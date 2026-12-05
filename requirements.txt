@@ -1,0 +1,2 @@
+python-telegram-bot[socks]>=21.0
+pytest>=7.0

@@ -1,0 +1,40 @@
+# Reference systemd unit template.
+# Prefer running `sudo bash install-service.sh` which auto-generates paths for your user & directory.
+[Unit]
+Description=Antigravity (agy) Telegram Two-Way Control Bot
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=<your-user>
+WorkingDirectory=/path/to/agy-telegram-bot
+Environment=HOME=/home/<your-user>
+Environment=PATH=/home/<your-user>/.local/agy-ipv4-bin:/home/<your-user>/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=/path/to/agy-telegram-bot/.env
+ExecStart=/path/to/agy-telegram-bot/.venv/bin/python /path/to/agy-telegram-bot/bot.py
+
+# Lifecycle & crash-loop protection
+Restart=on-failure
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=15
+
+# Resource guardrails (tuned for 2GB VPS: protect host SSH/proxy from runaway child processes)
+MemoryHigh=1024M
+MemoryMax=1400M
+TasksMax=256
+LimitNOFILE=65536
+
+# Filesystem hardening (Note: avoid NoNewPrivileges-implying directives so 'agy --sandbox' works)
+UMask=0077
+PrivateTmp=true
+ProtectSystem=full
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

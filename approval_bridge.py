@@ -1,0 +1,421 @@
+"""Local loopback HTTP approval bridge for Antigravity PreToolUse hooks."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import secrets
+import time
+from collections import defaultdict
+from typing import Any, Callable
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.error import BadRequest, TelegramError
+
+from agy_telemetry import _h, approval_command_key
+from session_runtime import PendingApproval
+
+logger = logging.getLogger("agy-telegram-bot")
+
+
+class ApprovalBridge:
+    """Loopback 127.0.0.1:0 HTTP server bridging `approval_hook.py` to Telegram buttons."""
+
+    def __init__(
+        self,
+        allowed_users: set[int],
+        approval_timeout: float = 120.0,
+    ) -> None:
+        self.allowed_users = allowed_users
+        self.approval_timeout = approval_timeout
+        self.token: str = secrets.token_hex(24)
+        self.server: asyncio.AbstractServer | None = None
+        self.url: str | None = None
+        self.pending_approvals: dict[str, PendingApproval] = {}
+        self.session_allowed_cmds: dict[int, set[str]] = defaultdict(set)
+        self._bot: Any = None
+
+    def bind_bot(self, bot: Any) -> None:
+        self._bot = bot
+
+    def clear_session_allowlist(self, chat_id: int) -> None:
+        self.session_allowed_cmds.pop(chat_id, None)
+
+    def inject_env(self, env: dict[str, str], chat_id: int, enabled: bool) -> None:
+        if enabled and self.url:
+            env["AGY_TG_APPROVAL_URL"] = self.url
+            env["AGY_TG_APPROVAL_TOKEN"] = self.token
+            env["AGY_TG_CHAT_ID"] = str(chat_id)
+        else:
+            env.pop("AGY_TG_APPROVAL_URL", None)
+            env.pop("AGY_TG_APPROVAL_TOKEN", None)
+            env.pop("AGY_TG_CHAT_ID", None)
+
+    async def start(self) -> str | None:
+        self.server = await asyncio.start_server(
+            self._handle_http, "127.0.0.1", 0
+        )
+        sockets = self.server.sockets or []
+        if sockets:
+            port = sockets[0].getsockname()[1]
+            self.url = f"http://127.0.0.1:{port}/approve"
+            logger.info("Telegram approval bridge listening on %s", self.url)
+        return self.url
+
+    async def stop(self) -> None:
+        for req_id in list(self.pending_approvals.keys()):
+            pending = self.pending_approvals.pop(req_id, None)
+            if pending and not pending.future.done():
+                pending.future.set_result(
+                    {"decision": "deny", "reason": "Bot shutting down."}
+                )
+        if self.server is not None:
+            self.server.close()
+            try:
+                await self.server.wait_closed()
+            except Exception:
+                pass
+            self.server = None
+            self.url = None
+
+    def cleanup_stale(self, max_age_secs: float = 300.0) -> int:
+        now = time.monotonic()
+        stale_keys = [
+            req_id
+            for req_id, pending in list(self.pending_approvals.items())
+            if (now - pending.created_at) > max_age_secs
+        ]
+        cleaned = 0
+        for req_id in stale_keys:
+            pending = self.pending_approvals.pop(req_id, None)
+            if pending and not pending.future.done():
+                pending.future.set_result(
+                    {"decision": "deny", "reason": "Stale approval cleaned up."}
+                )
+                cleaned += 1
+        return cleaned
+
+    async def cancel_for_chat(
+        self, chat_id: int, reason: str = "任务已取消，授权请求作废"
+    ) -> None:
+        for req_id, pending in list(self.pending_approvals.items()):
+            if pending.chat_id != chat_id:
+                continue
+            self.pending_approvals.pop(req_id, None)
+            if not pending.future.done():
+                pending.future.set_result({"decision": "deny", "reason": reason})
+            if pending.message is not None:
+                try:
+                    await pending.message.edit_text(
+                        f"<b>🛑 {_h(reason)}</b>\n"
+                        f"<pre><code>{_h(pending.command[:1000])}</code></pre>",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=None,
+                    )
+                except TelegramError:
+                    pass
+
+    @staticmethod
+    async def _send_http_json(
+        writer: asyncio.StreamWriter,
+        status: int,
+        status_text: str,
+        payload: dict[str, Any],
+    ) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = (
+            f"HTTP/1.1 {status} {status_text}\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        writer.write(headers + body)
+        await writer.drain()
+
+    async def _handle_http(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            raw_head = await asyncio.wait_for(
+                reader.readuntil(b"\r\n\r\n"), timeout=10.0
+            )
+        except Exception:
+            writer.close()
+            return
+
+        try:
+            header_lines = raw_head.decode("latin-1").split("\r\n")
+            req_parts = header_lines[0].split(" ")
+            if len(req_parts) < 2:
+                await self._send_http_json(
+                    writer, 400, "Bad Request", {"decision": "deny"}
+                )
+                return
+            method, path = req_parts[0].upper(), req_parts[1]
+            headers: dict[str, str] = {}
+            for hline in header_lines[1:]:
+                if ":" in hline:
+                    k, v = hline.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+
+            auth = headers.get("authorization", "")
+            expected = f"Bearer {self.token}"
+            if (
+                method != "POST"
+                or path != "/approve"
+                or not secrets.compare_digest(auth, expected)
+            ):
+                await self._send_http_json(
+                    writer, 403, "Forbidden", {"decision": "deny"}
+                )
+                return
+
+            content_len = int(headers.get("content-length", "0") or "0")
+            if content_len <= 0 or content_len > 1024 * 1024:
+                await self._send_http_json(
+                    writer, 400, "Bad Request", {"decision": "deny"}
+                )
+                return
+
+            raw_body = await asyncio.wait_for(
+                reader.readexactly(content_len), timeout=10.0
+            )
+            data = json.loads(raw_body.decode("utf-8", errors="replace"))
+            chat_id = int(data.get("chat_id", 0))
+            if chat_id not in self.allowed_users:
+                await self._send_http_json(
+                    writer, 403, "Forbidden", {"decision": "deny"}
+                )
+                return
+
+            decision = await self.request_telegram_approval(
+                chat_id=chat_id,
+                tool_name=str(data.get("tool_name") or "run_command"),
+                tool_args=(
+                    data.get("tool_args")
+                    if isinstance(data.get("tool_args"), dict)
+                    else {}
+                ),
+                cwd=str(data.get("cwd") or ""),
+            )
+            await self._send_http_json(writer, 200, "OK", decision)
+        except Exception as exc:
+            logger.exception("Approval bridge HTTP handler error: %s", exc)
+            try:
+                await self._send_http_json(
+                    writer,
+                    500,
+                    "Internal Server Error",
+                    {"decision": "deny", "reason": f"Approval bridge error: {exc}"},
+                )
+            except Exception:
+                pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def request_telegram_approval(
+        self,
+        chat_id: int,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        cwd: str,
+    ) -> dict[str, str]:
+        command = str(
+            tool_args.get("CommandLine")
+            or tool_args.get("command")
+            or tool_args.get("commandLine")
+            or tool_args.get("cmd")
+            or ""
+        ).strip()
+        summary = str(tool_args.get("toolSummary") or "").strip()
+        bypass_sandbox = bool(
+            tool_args.get("BypassSandbox") or tool_args.get("bypassSandbox")
+        )
+        display_cmd = command or json.dumps(tool_args, ensure_ascii=False)[:400]
+        allow_key = approval_command_key(command, bypass_sandbox=bypass_sandbox)
+
+        if allow_key and allow_key in self.session_allowed_cmds.get(chat_id, set()):
+            logger.info(
+                "Auto-approved session-allowed command (%s) for chat=%s",
+                allow_key,
+                chat_id,
+            )
+            return {
+                "decision": "auto_approve",
+                "reason": f"Session-allowed command ({allow_key}) in Telegram.",
+            }
+
+        if self._bot is None:
+            return {
+                "decision": "deny",
+                "reason": "Telegram bot application is not ready.",
+            }
+
+        request_id = secrets.token_hex(6)
+        future: asyncio.Future[dict[str, str]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        pending = PendingApproval(
+            request_id=request_id,
+            chat_id=chat_id,
+            command=display_cmd,
+            cwd=cwd,
+            bypass_sandbox=bypass_sandbox,
+            allow_key=allow_key,
+            future=future,
+            created_at=time.monotonic(),
+        )
+        self.pending_approvals[request_id] = pending
+
+        meta_lines: list[str] = []
+        if cwd:
+            meta_lines.append(f"目录  <code>{_h(cwd)}</code>")
+        if summary:
+            meta_lines.append(f"<i>说明: {_h(summary)}</i>")
+        if bypass_sandbox:
+            meta_lines.append("⚠️ <b>请求在沙箱外运行 (BypassSandbox)</b>")
+
+        lines = ["▎<b>请求授权执行命令</b>"]
+        if meta_lines:
+            lines.append("\n<blockquote>" + "\n".join(meta_lines) + "</blockquote>")
+        lines.append(f"\n<pre><code>{_h(display_cmd[:1500])}</code></pre>")
+        lines.append(f"\n<i>{int(self.approval_timeout)} 秒内未操作将自动拒绝</i>")
+
+        row1 = [
+            InlineKeyboardButton("✅ 允许本次", callback_data=f"approve:once:{request_id}")
+        ]
+        if allow_key:
+            label = f"✅ 本会话允许 {allow_key}"
+            if len(label) > 32:
+                label = label[:29] + "..."
+            row1.append(
+                InlineKeyboardButton(
+                    label, callback_data=f"approve:session:{request_id}"
+                )
+            )
+        rows = [
+            row1,
+            [InlineKeyboardButton("❌ 拒绝", callback_data=f"approve:deny:{request_id}")],
+        ]
+
+        try:
+            pending.message = await self._bot.send_message(
+                chat_id=chat_id,
+                text="\n".join(lines),
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+        except TelegramError as exc:
+            self.pending_approvals.pop(request_id, None)
+            logger.warning("Failed to send Telegram approval prompt: %s", exc)
+            return {
+                "decision": "deny",
+                "reason": f"Failed to send Telegram prompt: {exc}",
+            }
+
+        try:
+            return await asyncio.wait_for(future, timeout=self.approval_timeout)
+        except asyncio.TimeoutError:
+            self.pending_approvals.pop(request_id, None)
+            if pending.message is not None:
+                try:
+                    await pending.message.edit_text(
+                        "<b>⏱️ 授权已超时（已自动拒绝）</b>\n"
+                        f"<pre><code>{_h(display_cmd[:1500])}</code></pre>",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=None,
+                    )
+                except TelegramError:
+                    pass
+            return {"decision": "deny", "reason": "Telegram approval timed out."}
+        except asyncio.CancelledError:
+            self.pending_approvals.pop(request_id, None)
+            return {"decision": "deny", "reason": "Approval request cancelled."}
+
+    async def handle_callback(
+        self, update: Update, is_allowed: Callable[[Update], bool]
+    ) -> None:
+        query = update.callback_query
+        if not query:
+            return
+        if not is_allowed(update):
+            await query.answer("无权操作", show_alert=True)
+            return
+
+        parts = (query.data or "").split(":", 2)
+        if len(parts) != 3 or parts[0] != "approve":
+            await query.answer()
+            return
+        action, request_id = parts[1], parts[2]
+
+        pending = self.pending_approvals.pop(request_id, None)
+        if not pending or pending.future.done():
+            await query.answer("该授权请求已过期或已处理", show_alert=True)
+            try:
+                await query.edit_message_reply_markup(reply_markup=None)
+            except TelegramError:
+                pass
+            return
+
+        chat = update.effective_chat
+        if not chat or chat.id != pending.chat_id:
+            self.pending_approvals[request_id] = pending
+            await query.answer("会话不匹配", show_alert=True)
+            return
+
+        if action == "once":
+            logger.info(
+                "Approval callback triggered: action=once, request_id=%s, chat_id=%s",
+                request_id,
+                pending.chat_id,
+            )
+            decision = {
+                "decision": "auto_approve",
+                "reason": "Approved once by user in Telegram.",
+            }
+            toast = "已授权本次执行"
+            header = "✅ 已授权本次执行"
+        elif action == "session":
+            if pending.allow_key:
+                self.session_allowed_cmds[pending.chat_id].add(pending.allow_key)
+                header = f"✅ 已授权（本会话自动放行: {pending.allow_key}）"
+                toast = f"本会话已放行 {pending.allow_key}"
+            else:
+                header = "✅ 已授权本次执行"
+                toast = "已授权本次执行"
+            decision = {
+                "decision": "auto_approve",
+                "reason": f"Approved for session ({pending.allow_key or 'once'}) by user in Telegram.",
+            }
+        else:
+            decision = {
+                "decision": "deny",
+                "reason": "Denied by user in Telegram.",
+            }
+            toast = "已拒绝执行"
+            header = "❌ 已拒绝执行"
+
+        pending.future.set_result(decision)
+        await query.answer(toast)
+
+        detail_lines = [f"▎<b>{_h(header)}</b>"]
+        if pending.cwd:
+            detail_lines.append(f"\n· 目录  <code>{_h(pending.cwd)}</code>")
+        detail_lines.append(f"\n<pre><code>{_h(pending.command[:1500])}</code></pre>")
+        try:
+            await query.edit_message_text(
+                "\n".join(detail_lines),
+                parse_mode=ParseMode.HTML,
+                reply_markup=None,
+            )
+        except BadRequest as exc:
+            if "Message is not modified" not in str(exc):
+                logger.debug("Approval edit ignored: %s", exc)
+        except TelegramError as exc:
+            logger.debug("Approval edit error: %s", exc)

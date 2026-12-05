@@ -1,0 +1,125 @@
+# Antigravity (`agy`) Telegram 双向控制机器人
+
+> **v1.0.0** · 把官方 Google Antigravity CLI（`agy`）的完整终端体验搬进个人 Telegram 对话框。
+
+通过 Telegram 远程与本机官方 Antigravity CLI（`agy`）进行常驻多轮对话，支持一键切换模型与推理强度、实时查看上下文占用与账号剩余额度、`/compact` 保留记忆压缩、Markdown 代码块一键复制、以及终端命令 Telegram 按钮授权。
+
+## 核心特性
+
+- **常驻免冷启动会话**：通过 `agy --input-format stream-json --output-format stream-json` 保持长连接，响应迅速。
+- **结构化交互卡片**：`/status`、`/context`、`/usage`、`/model`、`/mode` 均采用 Telegram HTML 卡片 + 内联按钮，可在单张卡片内互相切换。
+- **上下文监控与一键压缩**：`/context` 实时读取会话 Token 占用、缓存命中率与轮次，支持 `/compact`（或卡片按钮）保留核心记忆压缩上下文；`/usage` 查看账号剩余额度与重置倒计时。
+- **Markdown 原生渲染**：普通回复自动转换为 Telegram HTML，代码块带语言标签与一键复制按钮，表格自动转为移动端友好清单。
+- **Telegram 命令授权弹窗**：配合 Antigravity 官方 `PreToolUse` 钩子（`hooks.json` + `approval_hook.py`），在 `accept-edits` 模式下执行终端命令前弹窗供你点击「允许本次 / 本会话允许 / 拒绝」。
+- **白名单安全隔离**：强制校验 `ALLOWED_USER_IDS`，仅允许本人控制。
+
+## 快速部署
+
+### 1. 前置条件
+在目标 Linux 服务器上安装并登录官方 `agy` CLI：
+
+```bash
+agy --version
+agy models
+```
+
+### 2. 拉取代码并安装 Python 依赖
+
+```bash
+git clone https://github.com/passeway/agy-telegram-bot.git
+cd agy-telegram-bot
+python3 -m venv .venv
+.venv/bin/pip install -U pip -r requirements.txt
+```
+
+### 3. 配置 `.env`
+
+```bash
+cp .env.example .env
+vim .env
+```
+
+必填项：
+- `TELEGRAM_BOT_TOKEN`：在 Telegram 找 `@BotFather` 创建（**每台服务器必须使用独立 Token**）
+- `ALLOWED_USER_IDS`：在 Telegram 找 `@userinfobot` 获取你的数字 ID（仅限本人使用）
+
+可选项：
+- `AGY_WORKDIR`：默认工作目录（留空默认当前用户家目录）
+- `AGY_BIN`：`agy` 可执行文件路径（留空自动查找）
+- `AGY_MODELS`：自定义 `/model` 按钮列表（留空则自动执行 `agy models` 获取）
+- `TELEGRAM_PROXY`：访问 Telegram API 的 HTTP/SOCKS5 代理地址
+
+### 4. 启用 Telegram 命令授权弹窗（可选，推荐）
+
+将 `hooks.json` 中的路径改为你的实际项目路径后，复制到 `~/.gemini/config/hooks.json`：
+
+```bash
+mkdir -p ~/.gemini/config
+cp hooks.json ~/.gemini/config/hooks.json
+```
+
+> 仅在通过 `agy-telegram-bot` 运行且处于 `accept-edits` / `auto` 模式时生效，不影响你在终端直接使用 `agy`。
+
+### 5. 注册 systemd 开机自启服务（自动初始化钩子与记忆模板）
+
+```bash
+sudo bash install-service.sh
+```
+
+> 安装脚本会自动完成：权限收紧、生成 `~/.gemini/config/hooks.json`、从 `templates/` 非覆盖初始化 `~/.agents/rules/memory.md` 长期记忆与 `~/.agents/skills/` 按需技能库（若本机已存在则保留原文件不覆盖），并注册启动 `systemd` 服务。
+
+常用运维命令：
+
+```bash
+systemctl status agy-telegram-bot
+journalctl -u agy-telegram-bot -n 30 --no-pager
+systemctl restart agy-telegram-bot
+```
+
+## 支持的 Telegram 命令
+
+| 命令 | 说明 |
+| :--- | :--- |
+| 直接发文字 / 图片 / 文件 | 与 `agy` 连续对话或分析上传的文件 |
+| `/status` | 打开会话仪表盘（支持一键跳转上下文、额度、模型、权限开关） |
+| `/context` | 查看当前会话上下文占用、缓存命中率与累计消耗（内置一键压缩按钮） |
+| `/compact [可选重点说明]` | 压缩当前会话上下文（生成检查点摘要，保留核心工作记忆并释放空间） |
+| `/learn [可选说明]` | 透传官方 `/learn` 指令，将本次经验沉淀到长期记忆或按需技能库 |
+| `/plan` / `/goal` / `/grill-me` / `/boost` 等 | 未被 Bot 占用的官方斜杠指令自动透传给 `agy` 原生执行 |
+| `/usage` | 查看账号剩余额度、AI Credits 余额与重置时间 |
+| `/model [模型名\|default]` | 两步式选择：先选模型系列，再选推理强度（也支持手动指定） |
+| `/effort [low\|medium\|high\|xhigh\|max\|default]` | 直接切换当前模型的推理强度 |
+| `/mode [auto\|accept-edits\|plan\|unsafe]` | 打开权限与运行开关面板，或手动切换权限模式 |
+| `/sandbox [on\|off]` | 开关 `--sandbox` 终端沙箱 |
+| `/verbose [on\|off]` | 开关工具调用进度显示与回复末尾上下文/耗时尾注 |
+| `/cd <路径>` | 切换当前会话的工作目录 |
+| `/new` | 开启新会话（清空上下文与本会话已放行命令记录） |
+| `/stop` | 立即中断正在执行的任务 |
+| `/resume [会话ID]` | 弹出最近历史会话按钮列表一键切换，或手动指定会话 ID |
+| `/restart` | 安全语法预检后在会话内一键重启机器人并加载最新代码 |
+| `/help` | 查看命令帮助 |
+
+## 运行单元测试
+
+```bash
+.venv/bin/pytest test_core_parsers.py test_parser.py -q
+```
+
+## 项目结构
+
+- `bot.py`：Telegram 交互控制、指令与卡片路由、自动预热与安全热重启
+- `approval_bridge.py`：本机回环审批 HTTP 服务（`127.0.0.1:0`）、会话放行与按钮授权回调
+- `session_runtime.py`：原子状态存储（`.lock`）、常驻会话进程管理、上传文件名净化与参数校验
+- `agy_telemetry.py`：CLI 输出解析、上下文与历史会话扫描、HTML 卡片构建
+- `stream_parser.py`：`agy --output-format stream-json` 事件流解析
+- `tg_markdown.py`：Markdown → 结构化 Telegram HTML 转换与代码块安全分段
+- `approval_hook.py` & `hooks.json`：Antigravity `PreToolUse` 命令授权钩子
+- `templates/`：跨机开箱可用的脱敏长期记忆（`rules/memory.md`）与按需技能模板（`skills/*/SKILL.md`）
+
+## 合规说明
+
+本项目仅通过调用未修改的官方 `agy` CLI 与官方 `PreToolUse` 钩子提供个人远程交互界面，不提取凭据、不绕过官方运行时、不做对外共享或模型代理。请务必仅将 `ALLOWED_USER_IDS` 设为本人 ID 自用，遵守 Google Antigravity 服务条款。
+
+## 开源协议
+
+基于 [MIT License](LICENSE) 开源；版本变更记录见 [CHANGELOG.md](CHANGELOG.md)。
