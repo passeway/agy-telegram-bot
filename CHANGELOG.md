@@ -11,7 +11,12 @@ All notable changes to `agy-telegram-bot` are documented in this file.
 - **忙时自动排队（上限 3 条）**：任务运行中发来的文字或媒体消息自动进入当前会话 FIFO 待办队列（附带「❌ 取消排队」按钮），上一轮结束后无缝自动接续执行；`/stop` 同步清理待办队列。
 - **常驻会话空闲自动休眠**：新增 `SESSION_IDLE_MINUTES`（默认 60 分钟），闲置超时后自动回收常驻子进程释放内存，保留 `conversation_id` 供下次发消息时无感唤醒续接。
 - **会话已放行命令管理与遥测缓存**：`/mode` 权限卡片新增展示本会话已放行命令列表及「🧹 清空已放行命令」按钮；`transcript.jsonl` 统计与历史会话扫描新增 `(mtime_ns, size)` 内存缓存，卡片切换实现零重复磁盘解析。
-- 自动化单元测试扩充至 **78 项**。
+
+### 安全与工程规范加固
+- **「本会话允许」严格只读白名单制**：`approval_command_key()` 由黑名单模式升级为显式只读/诊断命令白名单（`SAFE_SESSION_BINARIES` + `SAFE_SESSION_SUBCOMMANDS`），`rm`、`dd`、`chmod`、`kill`、`curl`、`ssh` 及相对路径脚本一律仅允许单次授权。
+- **服务端 `unsafe` 模式硬锁**：新增 `ALLOW_UNSAFE_MODE=false` 默认锁定策略，禁止在 Telegram 内直接开启 `unsafe` 免确认模式（需在服务器 `.env` 显式解锁），并补充 Telegram 2FA 安全指引。
+- **依赖版本锁定与 GitHub Actions CI**：`requirements.txt` 限定 `python-telegram-bot[socks]>=21.0,<23.0`，将 `pytest` 拆分至 `requirements-dev.txt`，并新增 `.github/workflows/ci.yml` 自动执行脚本校验、字节码编译与全量单测。
+- 自动化单元测试扩充至 **79 项**。
 
 ## [v1.1.0] - 2026-12-06
 

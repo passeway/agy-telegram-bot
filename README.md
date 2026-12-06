@@ -90,7 +90,7 @@ systemctl restart agy-telegram-bot
 | `/usage` | 查看账号剩余额度、AI Credits 余额与重置时间 |
 | `/model [模型名\|default]` | 两步式选择：先选模型系列，再选推理强度（也支持手动指定） |
 | `/effort [low\|medium\|high\|xhigh\|max\|default]` | 直接切换当前模型的推理强度 |
-| `/mode [auto\|accept-edits\|plan\|unsafe]` | 打开权限与运行开关面板，或手动切换权限模式 |
+| `/mode [auto\|accept-edits\|plan]` | 打开权限与运行开关面板，或手动切换权限模式（`unsafe` 默认在服务端锁定） |
 | `/sandbox [on\|off]` | 开关 `--sandbox` 终端沙箱 |
 | `/verbose [on\|off]` | 开关工具调用进度显示与回复末尾上下文/耗时尾注 |
 | `/cd <路径>` | 切换当前会话的工作目录 |
@@ -103,6 +103,7 @@ systemctl restart agy-telegram-bot
 ## 运行单元测试
 
 ```bash
+.venv/bin/pip install -r requirements-dev.txt
 .venv/bin/pytest test_core_parsers.py test_parser.py -q
 ```
 
@@ -117,9 +118,11 @@ systemctl restart agy-telegram-bot
 - `approval_hook.py` & `hooks.json`：Antigravity `PreToolUse` 命令授权钩子
 - `templates/`：跨机开箱可用的脱敏长期记忆（`rules/memory.md`）与按需技能模板（`skills/*/SKILL.md`）
 
-## 合规说明
+## 安全与合规说明
 
-本项目仅通过调用未修改的官方 `agy` CLI 与官方 `PreToolUse` 钩子提供个人远程交互界面，不提取凭据、不绕过官方运行时、不做对外共享或模型代理。请务必仅将 `ALLOWED_USER_IDS` 设为本人 ID 自用，遵守 Google Antigravity 服务条款。
+- **开启 Telegram 两步验证（2FA）**：由于白名单 Telegram 账号可直接控制本机 `agy` 会话与审批命令，请务必为你的 Telegram 账号开启「两步验证密码（Two-Step Verification）」与客户端锁屏密码。
+- **服务端 `unsafe` 硬锁**：默认关闭 Telegram 内切换 `unsafe` 全自动免确认模式的入口（`ALLOW_UNSAFE_MODE=false`），同时「本会话允许」按钮严格限制在只读诊断与测试命令白名单内；`rm`、`chmod`、`dd`、`curl`、`ssh` 等写操作或外连命令始终要求单次显式确认。
+- **官方原生合规调用**：本项目仅通过调用未修改的官方 `agy` CLI 与官方 `PreToolUse` 钩子提供个人远程交互界面，不提取凭据、不绕过官方运行时、不做对外共享或模型代理。请务必仅将 `ALLOWED_USER_IDS` 设为本人 ID 自用，遵守 Google Antigravity 服务条款。
 
 ## 开源协议
 

@@ -197,6 +197,13 @@ class AgyTelegramBot:
             os.chmod(UPLOAD_DIR, 0o700)
         home_dir = str(Path.home())
         default_workdir = os.environ.get("AGY_WORKDIR", home_dir).strip() or home_dir
+        env_skip_perms = parse_bool(
+            os.environ.get("AGY_SKIP_PERMISSIONS"), default=False
+        )
+        self.allow_unsafe_mode: bool = (
+            parse_bool(os.environ.get("ALLOW_UNSAFE_MODE"), default=False)
+            or env_skip_perms
+        )
         defaults = ChatConfig(
             conversation_id=None,
             workdir=default_workdir,
@@ -204,12 +211,18 @@ class AgyTelegramBot:
             effort=self.effort,
             mode=os.environ.get("AGY_MODE", "accept-edits").strip() or "accept-edits",
             sandbox=parse_bool(os.environ.get("AGY_SANDBOX"), default=True),
-            skip_permissions=parse_bool(
-                os.environ.get("AGY_SKIP_PERMISSIONS"), default=False
-            ),
+            skip_permissions=(env_skip_perms and self.allow_unsafe_mode),
             verbose=parse_bool(os.environ.get("AGY_VERBOSE"), default=False),
         )
         self.store = BotStateStore(STATE_FILE, defaults)
+        if not self.allow_unsafe_mode:
+            downgraded = False
+            for chat_cfg in self.store.chats.values():
+                if chat_cfg.skip_permissions:
+                    chat_cfg.skip_permissions = False
+                    downgraded = True
+            if downgraded:
+                self.store.save()
         self.env_models = parse_env_models(os.environ.get("AGY_MODELS", ""))
         self._cached_models: list[tuple[str, str]] = []
         self._models_cached_at: float = 0.0
@@ -2039,6 +2052,11 @@ class AgyTelegramBot:
         else:
             allow_block = ""
 
+        unsafe_desc = (
+            "全自动免确认执行"
+            if self.allow_unsafe_mode
+            else "已在服务端锁定（需在 .env 开启 ALLOW_UNSAFE_MODE=true）"
+        )
         text = (
             "▎<b>权限与运行开关</b>\n\n"
             f"<blockquote>权限模式  <code>{_h(cur_mode)}</code>\n"
@@ -2048,10 +2066,12 @@ class AgyTelegramBot:
             "· <code>accept-edits</code> — 改文件自动放行，命令走按钮授权\n"
             "· <code>auto</code> — 由 agy 按风险自动判断\n"
             "· <code>plan</code> — 只读规划，不修改任何文件\n"
-            f"· <code>unsafe</code> — 全自动免确认执行{allow_block}"
+            f"· <code>unsafe</code> — {unsafe_desc}{allow_block}"
         )
 
         def _m_btn(name: str) -> InlineKeyboardButton:
+            if name == "unsafe" and not self.allow_unsafe_mode:
+                return InlineKeyboardButton("🔒 unsafe", callback_data="cfg:mode:unsafe")
             mark = "✅ " if cur_mode == name else ""
             return InlineKeyboardButton(f"{mark}{name}", callback_data=f"cfg:mode:{name}")
 
@@ -2115,6 +2135,12 @@ class AgyTelegramBot:
                 return
             if val not in ("auto", "accept-edits", "plan", "unsafe"):
                 await query.answer("无效模式", show_alert=True)
+                return
+            if val == "unsafe" and not self.allow_unsafe_mode:
+                await query.answer(
+                    "🔒 unsafe 模式已在服务端禁用，需在服务器 .env 设置 ALLOW_UNSAFE_MODE=true",
+                    show_alert=True,
+                )
                 return
             cur_mode = "unsafe" if cfg.skip_permissions else cfg.mode
             if cur_mode != val:
@@ -2217,6 +2243,13 @@ class AgyTelegramBot:
         if val not in valid:
             await update.effective_message.reply_text(
                 f"❌ 无效模式。可选: <code>{', '.join(valid)}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if val == "unsafe" and not self.allow_unsafe_mode:
+            await update.effective_message.reply_text(
+                "🔒 <code>unsafe</code> 全自动免确认模式默认已在服务端锁定。\n"
+                "确需启用请在服务器 <code>.env</code> 中设置 <code>ALLOW_UNSAFE_MODE=true</code> 后发送 /restart。",
                 parse_mode=ParseMode.HTML,
             )
             return

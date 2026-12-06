@@ -60,66 +60,131 @@ MODEL_STATUS_WORDS = frozenset(
         "false",
     }
 )
-SUBCOMMAND_BINARIES = frozenset(
+SAFE_SESSION_BINARIES = frozenset(
     {
-        "git",
-        "gh",
-        "systemctl",
-        "docker",
-        "journalctl",
-        "kubectl",
-        "npm",
-        "pip",
-        "pip3",
-        "uv",
-        "cargo",
-        "apt",
-        "apt-get",
-        "agy",
+        "ls",
+        "ll",
+        "la",
+        "dir",
+        "tree",
+        "pwd",
+        "whoami",
+        "id",
+        "groups",
+        "uname",
+        "hostname",
+        "uptime",
+        "date",
+        "cal",
+        "df",
+        "du",
+        "free",
+        "ps",
+        "pgrep",
+        "lscpu",
+        "lsmem",
+        "lsblk",
+        "lspci",
+        "lsusb",
+        "lsof",
+        "ss",
+        "netstat",
+        "ping",
+        "dig",
+        "nslookup",
+        "host",
+        "traceroute",
+        "cat",
+        "head",
+        "tail",
+        "less",
+        "more",
+        "wc",
+        "nl",
+        "file",
+        "stat",
+        "readlink",
+        "realpath",
+        "basename",
+        "dirname",
+        "which",
+        "whereis",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "ag",
+        "fd",
+        "diff",
+        "cmp",
+        "md5sum",
+        "sha1sum",
+        "sha256sum",
+        "b2sum",
+        "sort",
+        "uniq",
+        "cut",
+        "tr",
+        "jq",
+        "yq",
+        "pytest",
+        "py.test",
+        "ruff",
+        "flake8",
+        "mypy",
+        "pyright",
+        "eslint",
+        "tsc",
     }
 )
-BROAD_EXEC_BINARIES = frozenset(
-    {
-        "sh",
-        "bash",
-        "zsh",
-        "dash",
-        "ksh",
-        "fish",
-        "csh",
-        "tcsh",
-        "env",
-        "sudo",
-        "su",
-        "eval",
-        "exec",
-        "nohup",
-        "timeout",
-        "nice",
-        "ionice",
-        "setsid",
-        "watch",
-        "python",
-        "python3",
-        "node",
-        "nodejs",
-        "deno",
-        "bun",
-        "perl",
-        "ruby",
-        "php",
-        "lua",
-        "xargs",
-        "find",
-        "awk",
-        "gawk",
-        "mawk",
-        "sed",
-    }
-)
-_VERSIONED_INTERPRETER_RE = re.compile(
-    r"^(?:python|pypy|perl|ruby|php|lua|node)[0-9.]*$"
-)
+SAFE_SESSION_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "git": frozenset(
+        {
+            "status",
+            "log",
+            "diff",
+            "show",
+            "rev-parse",
+            "ls-files",
+            "describe",
+            "shortlog",
+            "blame",
+        }
+    ),
+    "systemctl": frozenset(
+        {
+            "status",
+            "is-active",
+            "is-enabled",
+            "list-units",
+            "list-unit-files",
+            "list-timers",
+            "show",
+        }
+    ),
+    "docker": frozenset(
+        {"ps", "images", "logs", "inspect", "stats", "top", "version", "info"}
+    ),
+    "kubectl": frozenset(
+        {
+            "get",
+            "describe",
+            "logs",
+            "top",
+            "version",
+            "cluster-info",
+            "api-resources",
+            "explain",
+        }
+    ),
+    "gh": frozenset({"status"}),
+    "pip": frozenset({"list", "show", "freeze", "check"}),
+    "pip3": frozenset({"list", "show", "freeze", "check"}),
+    "uv": frozenset({"tree", "version"}),
+    "npm": frozenset({"list", "ls", "outdated", "view", "info"}),
+    "cargo": frozenset({"check", "test", "clippy", "tree", "version"}),
+    "agy": frozenset({"models", "usage", "version"}),
+}
 
 
 @dataclass
@@ -772,7 +837,7 @@ def group_models_by_family(models: list[tuple[str, str]]) -> list[ModelFamily]:
 
 
 def approval_command_key(command: str, bypass_sandbox: bool = False) -> str | None:
-    """Return a safe session-allowlist key for simple commands, or None if per-call approval is required."""
+    """Return a session-allowlist key ONLY for read-only/diagnostic commands; None forces per-call approval."""
     text = (command or "").strip()
     if not text or bypass_sandbox or SHELL_META_RE.search(text):
         return None
@@ -782,19 +847,29 @@ def approval_command_key(command: str, bypass_sandbox: bool = False) -> str | No
         return None
     if not tokens:
         return None
-    exe = Path(tokens[0]).name
+    raw_cmd = tokens[0]
+    if "/" in raw_cmd and not raw_cmd.startswith("/"):
+        return None
+    exe = Path(raw_cmd).name
     exe_low = exe.lower()
-    if (
-        not exe
-        or exe_low in BROAD_EXEC_BINARIES
-        or _VERSIONED_INTERPRETER_RE.fullmatch(exe_low)
-    ):
+    if not exe_low:
         return None
-    if exe_low in SUBCOMMAND_BINARIES:
+    if exe_low == "journalctl":
+        if any(
+            t.startswith(("--vacuum", "--rotate", "--flush", "--relinquish"))
+            for t in tokens[1:]
+        ):
+            return None
+        return "journalctl"
+    if exe_low in SAFE_SESSION_SUBCOMMANDS:
         if len(tokens) >= 2 and not tokens[1].startswith("-"):
-            return f"{exe_low} {tokens[1]}"
+            sub = tokens[1].lower()
+            if sub in SAFE_SESSION_SUBCOMMANDS[exe_low]:
+                return f"{exe_low} {sub}"
         return None
-    return exe
+    if exe_low in SAFE_SESSION_BINARIES:
+        return exe_low
+    return None
 
 
 def read_context_stats(

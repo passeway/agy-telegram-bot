@@ -1771,6 +1771,89 @@ class TestBotHelpers(unittest.TestCase):
             else:
                 os.environ["ALLOWED_USER_IDS"] = old_users
 
+    def test_unsafe_mode_server_side_lock(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        old_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        old_users = os.environ.get("ALLOWED_USER_IDS")
+        old_allow_unsafe = os.environ.get("ALLOW_UNSAFE_MODE")
+        old_skip_perms = os.environ.get("AGY_SKIP_PERMISSIONS")
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TESTTOKEN"
+            os.environ["ALLOWED_USER_IDS"] = "42"
+            os.environ["ALLOW_UNSAFE_MODE"] = "false"
+            os.environ["AGY_SKIP_PERMISSIONS"] = "false"
+
+            bot_locked = AgyTelegramBot()
+            self.assertFalse(bot_locked.allow_unsafe_mode)
+
+            async def _run_locked() -> None:
+                msg = SimpleNamespace(reply_text=AsyncMock())
+                upd = SimpleNamespace(
+                    effective_user=SimpleNamespace(id=42, username="owner"),
+                    effective_chat=SimpleNamespace(id=42),
+                    effective_message=msg,
+                )
+                await bot_locked.cmd_mode(upd, SimpleNamespace(args=["unsafe"]))
+                self.assertFalse(bot_locked.store.get(42).skip_permissions)
+                self.assertIn("ALLOW_UNSAFE_MODE=true", msg.reply_text.call_args.args[0])
+
+                q = SimpleNamespace(
+                    data="cfg:mode:unsafe",
+                    answer=AsyncMock(),
+                    edit_message_text=AsyncMock(),
+                )
+                cb_upd = SimpleNamespace(
+                    effective_user=SimpleNamespace(id=42, username="owner"),
+                    effective_chat=SimpleNamespace(id=42),
+                    callback_query=q,
+                )
+                await bot_locked.on_settings_callback(cb_upd, SimpleNamespace())
+                self.assertFalse(bot_locked.store.get(42).skip_permissions)
+                q.answer.assert_awaited_once()
+
+            asyncio.run(_run_locked())
+
+            # Enabling ALLOW_UNSAFE_MODE=true permits switching to unsafe
+            os.environ["ALLOW_UNSAFE_MODE"] = "true"
+            bot_unlocked = AgyTelegramBot()
+            bot_unlocked._restart_session_bg = AsyncMock()  # type: ignore[method-assign]
+            self.assertTrue(bot_unlocked.allow_unsafe_mode)
+
+            async def _run_unlocked() -> None:
+                with tempfile.TemporaryDirectory() as tmp:
+                    bot_unlocked.store = BotStateStore(
+                        Path(tmp) / "state.json", ChatConfig(workdir=tmp)
+                    )
+                    msg = SimpleNamespace(reply_text=AsyncMock())
+                    upd = SimpleNamespace(
+                        effective_user=SimpleNamespace(id=42, username="owner"),
+                        effective_chat=SimpleNamespace(id=42),
+                        effective_message=msg,
+                    )
+                    await bot_unlocked.cmd_mode(upd, SimpleNamespace(args=["unsafe"]))
+                    self.assertTrue(bot_unlocked.store.get(42).skip_permissions)
+
+            asyncio.run(_run_unlocked())
+        finally:
+            if old_token is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = old_token
+            if old_users is None:
+                os.environ.pop("ALLOWED_USER_IDS", None)
+            else:
+                os.environ["ALLOWED_USER_IDS"] = old_users
+            if old_allow_unsafe is None:
+                os.environ.pop("ALLOW_UNSAFE_MODE", None)
+            else:
+                os.environ["ALLOW_UNSAFE_MODE"] = old_allow_unsafe
+            if old_skip_perms is None:
+                os.environ.pop("AGY_SKIP_PERMISSIONS", None)
+            else:
+                os.environ["AGY_SKIP_PERMISSIONS"] = old_skip_perms
+
 
 if __name__ == "__main__":
     unittest.main()

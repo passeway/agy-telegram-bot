@@ -165,8 +165,8 @@ class TestApprovalCommandKey:
         assert key == "git log"
 
     def test_systemctl_subcommand(self):
-        key = approval_command_key("systemctl restart nginx")
-        assert key == "systemctl restart"
+        assert approval_command_key("systemctl status nginx") == "systemctl status"
+        assert approval_command_key("systemctl restart nginx") is None
 
     def test_docker_subcommand(self):
         key = approval_command_key("docker ps -a")
@@ -190,18 +190,36 @@ class TestApprovalCommandKey:
         assert approval_command_key("") is None
         assert approval_command_key("   ") is None
 
-    def test_unknown_binary_allowed(self):
-        key = approval_command_key("mycustomtool arg1")
-        assert key == "mycustomtool"
+    def test_unknown_or_destructive_binary_returns_none(self):
+        assert approval_command_key("mycustomtool arg1") is None
+        for cmd in (
+            "rm tmp.txt",
+            "rm -rf /",
+            "dd of=/dev/sda",
+            "mkfs.ext4 /dev/sdb",
+            "chmod 777 /",
+            "chown root:root file",
+            "kill -9 1234",
+            "curl https://example.com",
+            "wget https://example.com",
+            "ssh user@host",
+            "scp a user@host:b",
+        ):
+            assert approval_command_key(cmd) is None
 
     def test_subcommand_leading_flag_never_collapses_to_bare_exe(self):
         assert approval_command_key("git -C /repo status") is None
         assert approval_command_key("git -C /repo reset --hard") is None
+        assert approval_command_key("git reset --hard") is None
         assert approval_command_key("systemctl --no-pager stop nginx") is None
         assert approval_command_key("docker --context prod rm -f app") is None
+        assert approval_command_key("docker rm -f app") is None
         assert approval_command_key("git") is None
-        assert approval_command_key("gh pr list") == "gh pr"
+        assert approval_command_key("gh status") == "gh status"
+        assert approval_command_key("gh pr merge 1") is None
         assert approval_command_key("gh -R owner/repo repo delete") is None
+        assert approval_command_key("journalctl -u agy-telegram-bot -n 20") == "journalctl"
+        assert approval_command_key("journalctl --vacuum-size=10M") is None
 
     def test_versioned_interpreters_and_wrappers_return_none(self):
         assert approval_command_key("python3.12 script.py") is None
@@ -312,9 +330,9 @@ class TestEdgeCases:
         assert s.final_text() == "line1\nline2"
 
     def test_approval_key_path_command(self):
-        key = approval_command_key("./myscript.sh arg")
-        # Returns basename only (Path(...).name)
-        assert key == "myscript.sh"
+        assert approval_command_key("/usr/bin/ls -la") == "ls"
+        assert approval_command_key("./ls -la") is None
+        assert approval_command_key("./myscript.sh arg") is None
 
     def test_approval_key_sudo_returns_none(self):
         assert approval_command_key("sudo apt update") is None
