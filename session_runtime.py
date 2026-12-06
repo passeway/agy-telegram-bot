@@ -86,6 +86,12 @@ def sanitize_upload_filename(raw_name: str | None, fallback: str = "file") -> st
     return cleaned
 
 
+_VALID_MODES = frozenset({"accept-edits", "auto", "plan"})
+_VALID_EFFORTS = frozenset(
+    {"", "minimal", "low", "medium", "med", "high", "xhigh", "extra-high", "max"}
+)
+
+
 def load_dotenv(env_path: Path, override: bool = False) -> None:
     """Load key=value pairs from .env (optionally overriding existing env vars on hot restart)."""
     if not env_path.is_file():
@@ -96,9 +102,15 @@ def load_dotenv(env_path: Path, override: bool = False) -> None:
             continue
         key, value = line.split("=", 1)
         key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export ") :].strip()
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
+        else:
+            comment_match = re.search(r"\s+#", value)
+            if comment_match:
+                value = value[: comment_match.start()].rstrip()
         if key and (override or key not in os.environ):
             os.environ[key] = value
 
@@ -154,12 +166,45 @@ class BotStateStore:
                     cid = int(chat_id_str)
                 except (TypeError, ValueError):
                     continue
+                raw_conv = cfg.get("conversation_id")
+                conv_id = (
+                    raw_conv.strip()
+                    if isinstance(raw_conv, str) and is_valid_conversation_id(raw_conv)
+                    else None
+                )
+                raw_workdir = cfg.get("workdir")
+                workdir = (
+                    raw_workdir.strip()
+                    if isinstance(raw_workdir, str) and raw_workdir.strip()
+                    else self.defaults.workdir
+                )
+                raw_model = cfg.get("model", self.defaults.model)
+                model = (
+                    raw_model.strip()
+                    if isinstance(raw_model, str)
+                    and (not raw_model.strip() or is_valid_model_spec(raw_model))
+                    else self.defaults.model
+                )
+                raw_effort = cfg.get("effort", self.defaults.effort)
+                effort = (
+                    raw_effort.strip().lower()
+                    if isinstance(raw_effort, str)
+                    and raw_effort.strip().lower() in _VALID_EFFORTS
+                    else self.defaults.effort
+                )
+                raw_mode = cfg.get("mode", self.defaults.mode)
+                mode = (
+                    raw_mode.strip().lower()
+                    if isinstance(raw_mode, str)
+                    and raw_mode.strip().lower() in _VALID_MODES
+                    else self.defaults.mode
+                )
                 self.chats[cid] = ChatConfig(
-                    conversation_id=cfg.get("conversation_id"),
-                    workdir=cfg.get("workdir") or self.defaults.workdir,
-                    model=cfg.get("model", self.defaults.model),
-                    effort=cfg.get("effort", self.defaults.effort),
-                    mode=cfg.get("mode", self.defaults.mode),
+                    conversation_id=conv_id,
+                    workdir=workdir,
+                    model=model,
+                    effort=effort,
+                    mode=mode,
                     sandbox=bool(cfg.get("sandbox", self.defaults.sandbox)),
                     skip_permissions=bool(
                         cfg.get("skip_permissions", self.defaults.skip_permissions)

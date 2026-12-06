@@ -745,26 +745,43 @@ class TestBotHelpers(unittest.TestCase):
 
         hooks_path = Path(__file__).resolve().parent / "hooks.json"
         data = json.loads(hooks_path.read_text(encoding="utf-8"))
-        cmd = data["telegram-approval"]["PreToolUse"][0]["hooks"][0]["command"]
-        self.assertIn("AGY_TG_APPROVAL_URL", cmd)
+        pre_rules = data["telegram-approval"]["PreToolUse"]
+        self.assertEqual(len(pre_rules), 2)
+        self.assertEqual(pre_rules[0]["matcher"], "run_command")
+        self.assertEqual(pre_rules[1]["matcher"], "write_file|edit_file")
+        run_cmd = pre_rules[0]["hooks"][0]["command"]
+        edit_cmd = pre_rules[1]["hooks"][0]["command"]
+        self.assertIn("AGY_TG_APPROVAL_URL", run_cmd)
+        self.assertIn("AGY_TG_APPROVAL_URL", edit_cmd)
 
-        # Outside bot (no AGY_TG_APPROVAL_URL), shell fast-path must return allow
-        # without invoking Python (placeholder /path/to/... does not exist).
+        # Outside bot (no AGY_TG_APPROVAL_URL), run_command returns "ask" while
+        # write_file|edit_file fallback returns "allow" without failing open.
         clean_env = {
             k: v
             for k, v in os.environ.items()
             if not k.startswith("AGY_TG_")
         }
-        proc = subprocess.run(
-            ["/bin/sh", "-c", cmd],
+        proc_run = subprocess.run(
+            ["/bin/sh", "-c", run_cmd],
             input="{}",
             capture_output=True,
             text=True,
             env=clean_env,
             timeout=5,
         )
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "ask"})
+        self.assertEqual(proc_run.returncode, 0)
+        self.assertEqual(json.loads(proc_run.stdout.strip()), {"decision": "ask"})
+
+        proc_edit = subprocess.run(
+            ["/bin/sh", "-c", edit_cmd],
+            input="{}",
+            capture_output=True,
+            text=True,
+            env=clean_env,
+            timeout=5,
+        )
+        self.assertEqual(proc_edit.returncode, 0)
+        self.assertEqual(json.loads(proc_edit.stdout.strip()), {"decision": "allow"})
 
         # Mode gate: only accept-edits / auto without skip_permissions enable approval.
         self.assertTrue(
@@ -1943,7 +1960,8 @@ class TestBotHelpers(unittest.TestCase):
                 is_protected_file_target({"Path": str(Path(tmp) / "src" / "main.py")}, tmp, app_dir=app_dir)
             )
 
-            # Security-critical files require approval
+            # Security-critical files (including sibling imported modules, .venv, state.json) require approval
+            (app_dir / ".venv" / "lib").mkdir(parents=True)
             for protected in (
                 app_dir / ".env",
                 app_dir / ".env.local",
@@ -1951,7 +1969,13 @@ class TestBotHelpers(unittest.TestCase):
                 app_dir / "approval_hook.py",
                 app_dir / "approval_bridge.py",
                 app_dir / "session_runtime.py",
+                app_dir / "agy_telemetry.py",
+                app_dir / "stream_parser.py",
+                app_dir / "tg_markdown.py",
+                app_dir / "sitecustomize.py",
+                app_dir / "state.json",
                 app_dir / "install-service.sh",
+                app_dir / ".venv" / "lib" / "site.py",
                 Path(tmp) / "hooks.json",
                 Path(tmp) / "agy-telegram-bot.service",
             ):
@@ -1960,7 +1984,51 @@ class TestBotHelpers(unittest.TestCase):
                     msg=f"Expected {protected} to be protected",
                 )
 
-            # Non-destructive merge into existing hooks.json + health check
+            # SSH mode (no AGY_TG_*): normal file edit returns "allow", protected file edit returns "ask"
+            import subprocess
+            import sys
+
+            hook_script_real = Path(__file__).resolve().parent / "approval_hook.py"
+            clean_env = {
+                k: v for k, v in os.environ.items() if not k.startswith("AGY_TG_")
+            }
+            proc_normal = subprocess.run(
+                [sys.executable, str(hook_script_real)],
+                input=json.dumps(
+                    {
+                        "toolCall": {
+                            "name": "edit_file",
+                            "args": {"Path": str(Path(tmp) / "src" / "main.py")},
+                        },
+                        "cwd": tmp,
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                timeout=5,
+            )
+            self.assertEqual(json.loads(proc_normal.stdout.strip()), {"decision": "allow"})
+
+            proc_prot = subprocess.run(
+                [sys.executable, str(hook_script_real)],
+                input=json.dumps(
+                    {
+                        "toolCall": {
+                            "name": "edit_file",
+                            "args": {"Path": str(Path(tmp) / ".env")},
+                        },
+                        "cwd": tmp,
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                timeout=5,
+            )
+            self.assertEqual(json.loads(proc_prot.stdout.strip()), {"decision": "ask"})
+
+            # Non-destructive merge into existing hooks.json + 0600 permissions + health check
             hooks_file = Path(tmp) / "hooks.json"
             ok_missing, _ = inspect_hook_health(hooks_file)
             self.assertFalse(ok_missing)
@@ -1977,11 +2045,125 @@ class TestBotHelpers(unittest.TestCase):
                 python_bin=Path("/usr/bin/python3"),
                 hook_script=app_dir / "approval_hook.py",
             )
+            self.assertEqual(hooks_file.stat().st_mode & 0o777, 0o600)
             merged = json.loads(hooks_file.read_text(encoding="utf-8"))
             self.assertIn("custom-linter", merged)
             self.assertIn("telegram-approval", merged)
             ok_merged, detail = inspect_hook_health(hooks_file)
             self.assertTrue(ok_merged, msg=detail)
+
+    def test_prewarm_lock_does_not_strand_prompt_and_state_validation(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. load_dotenv strips inline comments on unquoted values & handles export prefix
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "export TEST_DOTENV_EXPORT=exported_ok\n"
+                "TEST_DOTENV_COMMENT=accept-edits # trailing comment\n"
+                "TEST_DOTENV_HASH=abc#123\n"
+                'TEST_DOTENV_QUOTED="keep # inside quotes"\n',
+                encoding="utf-8",
+            )
+            try:
+                load_dotenv(env_file, override=True)
+                self.assertEqual(os.environ.get("TEST_DOTENV_EXPORT"), "exported_ok")
+                self.assertEqual(os.environ.get("TEST_DOTENV_COMMENT"), "accept-edits")
+                self.assertEqual(os.environ.get("TEST_DOTENV_HASH"), "abc#123")
+                self.assertEqual(os.environ.get("TEST_DOTENV_QUOTED"), "keep # inside quotes")
+            finally:
+                for k in (
+                    "TEST_DOTENV_EXPORT",
+                    "TEST_DOTENV_COMMENT",
+                    "TEST_DOTENV_HASH",
+                    "TEST_DOTENV_QUOTED",
+                ):
+                    os.environ.pop(k, None)
+
+            # 2. BotStateStore._load sanitizes flag-injected / invalid fields
+            state_path = Path(tmp) / "state.json"
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "42": {
+                            "conversation_id": "--dangerously-skip-permissions",
+                            "workdir": "",
+                            "model": "--bad-flag",
+                            "effort": "invalid_tier",
+                            "mode": "--evil-mode",
+                            "sandbox": True,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            store = BotStateStore(
+                state_path, ChatConfig(workdir="/safe", mode="accept-edits")
+            )
+            loaded = store.get(42)
+            self.assertIsNone(loaded.conversation_id)
+            self.assertEqual(loaded.workdir, "/safe")
+            self.assertEqual(loaded.model, "")
+            self.assertEqual(loaded.effort, "")
+            self.assertEqual(loaded.mode, "accept-edits")
+
+        # 3. Prompt arriving while _prewarm_one holds chat_locks[chat_id] waits & executes instead of stranding in queue
+        old_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        old_users = os.environ.get("ALLOWED_USER_IDS")
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TESTTOKEN"
+            os.environ["ALLOWED_USER_IDS"] = "42"
+            bot = AgyTelegramBot()
+            executed: list[str] = []
+
+            async def _fake_single(
+                chat_id: int, upd: Any, ctx: Any, prompt: str
+            ) -> bool:
+                executed.append(prompt)
+                return False
+
+            bot._run_single_prompt = _fake_single  # type: ignore[method-assign]
+            bot._enqueue_busy_prompt = AsyncMock()  # type: ignore[method-assign]
+
+            async def _run() -> None:
+                prewarm_holding = asyncio.Event()
+                release_prewarm = asyncio.Event()
+
+                async def _fake_prewarm() -> None:
+                    async with bot.chat_locks[42]:
+                        prewarm_holding.set()
+                        await release_prewarm.wait()
+
+                pw_task = asyncio.create_task(_fake_prewarm())
+                await prewarm_holding.wait()
+
+                upd = SimpleNamespace(
+                    effective_user=SimpleNamespace(id=42, username="owner"),
+                    effective_chat=SimpleNamespace(id=42),
+                    effective_message=SimpleNamespace(reply_text=AsyncMock()),
+                )
+                prompt_task = asyncio.create_task(
+                    bot.execute_prompt(upd, SimpleNamespace(), "预热期间首条消息")
+                )
+                await asyncio.sleep(0.02)
+                bot._enqueue_busy_prompt.assert_not_awaited()
+
+                release_prewarm.set()
+                await asyncio.gather(pw_task, prompt_task)
+                self.assertEqual(executed, ["预热期间首条消息"])
+                self.assertNotIn(42, bot.running_chats)
+
+            asyncio.run(_run())
+        finally:
+            if old_token is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = old_token
+            if old_users is None:
+                os.environ.pop("ALLOWED_USER_IDS", None)
+            else:
+                os.environ["ALLOWED_USER_IDS"] = old_users
 
 
 if __name__ == "__main__":

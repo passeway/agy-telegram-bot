@@ -120,6 +120,8 @@ class _QueuedTurn:
     prompt: str
     preview: str
     notice_msg: Any = None
+    retired: bool = False
+    retire_fallback: str | None = None
 
 
 @dataclass
@@ -774,6 +776,8 @@ class AgyTelegramBot:
         items = list(q)
         q.clear()
         for item in items:
+            item.retired = True
+            item.retire_fallback = reason
             await self._retire_queue_notice(item.notice_msg, fallback_text=reason)
         return len(items)
 
@@ -818,6 +822,10 @@ class AgyTelegramBot:
             "<i>当前任务结束后将自动接着执行</i>",
             reply_markup=markup,
         )
+        if item.retired:
+            await self._retire_queue_notice(
+                item.notice_msg, fallback_text=item.retire_fallback
+            )
 
     async def on_queue_callback(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -861,28 +869,48 @@ class AgyTelegramBot:
         prompt: str,
     ) -> None:
         chat_id = update.effective_chat.id
-        lock = self.chat_locks[chat_id]
-        if lock.locked() or chat_id in self.running_chats:
+        if chat_id in self.running_chats:
             await self._enqueue_busy_prompt(chat_id, update, context, prompt)
             return
 
-        async with lock:
-            cur_update, cur_context, cur_prompt = update, context, prompt
-            while True:
-                was_cancelled = await self._run_single_prompt(
-                    chat_id, cur_update, cur_context, cur_prompt
-                )
-                if was_cancelled or self._shutting_down:
+        lock = self.chat_locks[chat_id]
+        self.running_chats.add(chat_id)
+        self.cancelled_chats.discard(chat_id)
+        try:
+            async with lock:
+                if chat_id in self.cancelled_chats or self._shutting_down:
                     await self._clear_chat_queue(chat_id)
-                    break
-                q = self.pending_queues.get(chat_id)
-                if not q:
-                    break
-                next_item = q.popleft()
-                await self._retire_queue_notice(next_item.notice_msg)
-                cur_update = next_item.update
-                cur_context = next_item.context
-                cur_prompt = next_item.prompt
+                    return
+                cur_update, cur_context, cur_prompt = update, context, prompt
+                while True:
+                    self.running_chats.add(chat_id)
+                    was_cancelled = await self._run_single_prompt(
+                        chat_id, cur_update, cur_context, cur_prompt
+                    )
+                    if (
+                        was_cancelled
+                        or chat_id in self.cancelled_chats
+                        or self._shutting_down
+                    ):
+                        await self._clear_chat_queue(chat_id)
+                        break
+                    q = self.pending_queues.get(chat_id)
+                    if not q:
+                        self.running_chats.discard(chat_id)
+                        break
+                    next_item = q.popleft()
+                    next_item.retired = True
+                    next_item.retire_fallback = None
+                    await self._retire_queue_notice(next_item.notice_msg)
+                    if chat_id in self.cancelled_chats or self._shutting_down:
+                        await self._clear_chat_queue(chat_id)
+                        break
+                    cur_update = next_item.update
+                    cur_context = next_item.context
+                    cur_prompt = next_item.prompt
+        finally:
+            self.running_chats.discard(chat_id)
+            self.cancelled_chats.discard(chat_id)
 
     async def _run_single_prompt(
         self,
@@ -898,7 +926,6 @@ class AgyTelegramBot:
             self._typing_loop(context.bot, chat_id, stop_typing)
         )
         self.running_chats.add(chat_id)
-        self.cancelled_chats.discard(chat_id)
         status_msg_box: list[Any] = [None]
         is_compact = prompt.lstrip().startswith("/compact")
         was_cancelled = False
@@ -1041,8 +1068,6 @@ class AgyTelegramBot:
             )
             return False
         finally:
-            self.running_chats.discard(chat_id)
-            self.cancelled_chats.discard(chat_id)
             stop_typing.set()
             typing_task.cancel()
             _ = was_cancelled
@@ -1099,7 +1124,7 @@ class AgyTelegramBot:
         cleared_q = await self._clear_chat_queue(chat_id, reason="🛑 已随 /stop 取消排队")
         await self.approval_bridge.cancel_for_chat(chat_id)
         session = self.sessions.get(chat_id)
-        if chat_id not in self.running_chats or not session or not session.alive:
+        if chat_id not in self.running_chats:
             if cleared_q:
                 await update.effective_message.reply_text(
                     f"🛑 已清空 {cleared_q} 条待办排队消息。"
@@ -1108,27 +1133,42 @@ class AgyTelegramBot:
                 await update.effective_message.reply_text("当前没有正在运行的任务。")
             return
         self.cancelled_chats.add(chat_id)
-        try:
-            os.killpg(os.getpgid(session.proc.pid), signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        if session and session.alive:
+            try:
+                os.killpg(os.getpgid(session.proc.pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
-        async def _force_kill_if_stuck() -> None:
-            await asyncio.sleep(3)
-            if session.alive:
-                try:
-                    os.killpg(os.getpgid(session.proc.pid), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            async def _force_kill_if_stuck() -> None:
+                await asyncio.sleep(3)
+                if session.alive:
+                    try:
+                        os.killpg(os.getpgid(session.proc.pid), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
-        asyncio.create_task(_force_kill_if_stuck())
+            asyncio.create_task(_force_kill_if_stuck())
         q_note = f"（同时清空 {cleared_q} 条排队消息）" if cleared_q else ""
         await update.effective_message.reply_text(
             f"🛑 已发送中断信号，正在停止当前任务{q_note}..."
         )
 
+    async def _gather_status_telemetry(
+        self, cfg: ChatConfig
+    ) -> tuple[ContextStats | None, tuple[bool, str] | None]:
+        if self.should_enable_approval(cfg):
+            return await asyncio.gather(
+                asyncio.to_thread(read_context_stats, cfg.conversation_id),
+                asyncio.to_thread(inspect_hook_health),
+            )
+        ctx_stats = await asyncio.to_thread(read_context_stats, cfg.conversation_id)
+        return ctx_stats, None
+
     def _build_status_card(
-        self, chat_id: int, ctx_stats: ContextStats | None | object = _UNSET
+        self,
+        chat_id: int,
+        ctx_stats: ContextStats | None | object = _UNSET,
+        hook_health: tuple[bool, str] | None = None,
     ) -> tuple[str, InlineKeyboardMarkup]:
         cfg = self.store.get(chat_id)
         session = self.sessions.get(chat_id)
@@ -1203,7 +1243,9 @@ class AgyTelegramBot:
         verbose_badge = "开启" if cfg.verbose else "关闭"
         hook_warn_line = ""
         if self.should_enable_approval(cfg):
-            hook_ok, hook_detail = inspect_hook_health()
+            hook_ok, hook_detail = (
+                hook_health if hook_health is not None else inspect_hook_health()
+            )
             if not hook_ok:
                 hook_warn_line = f"\n· ⚠️ 钩子 <i>{_h(hook_detail)}</i>"
 
@@ -1240,8 +1282,10 @@ class AgyTelegramBot:
             return
         chat_id = update.effective_chat.id
         cfg = self.store.get(chat_id)
-        ctx_stats = await asyncio.to_thread(read_context_stats, cfg.conversation_id)
-        text, markup = self._build_status_card(chat_id, ctx_stats=ctx_stats)
+        ctx_stats, hook_health = await self._gather_status_telemetry(cfg)
+        text, markup = self._build_status_card(
+            chat_id, ctx_stats=ctx_stats, hook_health=hook_health
+        )
         await self._reply_html_card(update, text, reply_markup=markup)
 
     async def on_status_callback(
@@ -1286,8 +1330,10 @@ class AgyTelegramBot:
             await query.answer()
         else:
             cfg = self.store.get(chat_id)
-            ctx_stats = await asyncio.to_thread(read_context_stats, cfg.conversation_id)
-            text, markup = self._build_status_card(chat_id, ctx_stats=ctx_stats)
+            ctx_stats, hook_health = await self._gather_status_telemetry(cfg)
+            text, markup = self._build_status_card(
+                chat_id, ctx_stats=ctx_stats, hook_health=hook_health
+            )
             await query.answer("已刷新")
 
         await self._edit_html_card(query, text, reply_markup=markup)

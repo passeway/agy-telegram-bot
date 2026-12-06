@@ -15,7 +15,8 @@ description: >-
 - `agy_telemetry.py`: `agy` CLI output parsers (`models`, `usage`, `/credits`), `transcript.jsonl` context/checkpoint telemetry, local read-only `/memory` snapshot, and HTML card builders.
 - `stream_parser.py`: NDJSON `stream-json` event stream parser.
 - `tg_markdown.py`: Markdown-to-Telegram-HTML converter and fence-safe chunk splitter.
-- `approval_hook.py`: Stdlib-only `PreToolUse` hook invoked by `~/.gemini/config/hooks.json`.
+- `approval_hook.py`: Stdlib-only `PreToolUse` hook (`run_command` + protected `write_file|edit_file` gating, `--install` lossless merger) invoked by `~/.gemini/config/hooks.json`.
+- `requirements.txt` & `requirements-dev.txt`: Pinned runtime dependency (`python-telegram-bot[socks]`) and dev test runner (`pytest`).
 
 ## Verification Checklist (Before Finishing Any Code Change)
 

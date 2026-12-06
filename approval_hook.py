@@ -20,8 +20,18 @@ PROTECTED_BOT_FILENAMES = frozenset(
         "approval_hook.py",
         "approval_bridge.py",
         "session_runtime.py",
+        "agy_telemetry.py",
+        "stream_parser.py",
+        "tg_markdown.py",
         "install-service.sh",
+        "state.json",
+        "state.tmp",
+        "state.json.lock",
+        ".restart_notify.json",
     }
+)
+PROTECTED_BOT_SUFFIXES = frozenset(
+    {".py", ".pyw", ".pyc", ".pyo", ".pyd", ".so", ".pth", ".sh"}
 )
 
 
@@ -63,32 +73,54 @@ def is_protected_file_target(
         return True
 
     protected_dir = (app_dir if app_dir is not None else BOT_APP_DIR).resolve()
-    if resolved.parent == protected_dir and fname in PROTECTED_BOT_FILENAMES:
-        return True
+    for subdir_name in (".venv", ".git"):
+        sub_dir = protected_dir / subdir_name
+        if resolved == sub_dir or sub_dir in resolved.parents:
+            return True
+
+    if resolved.parent == protected_dir:
+        if fname in PROTECTED_BOT_FILENAMES or resolved.suffix.lower() in PROTECTED_BOT_SUFFIXES:
+            return True
 
     return False
 
 
 def build_hook_entry(python_bin: str | Path, hook_script: str | Path) -> dict[str, Any]:
     """Build the `telegram-approval` hook block for `~/.gemini/config/hooks.json`."""
-    cmd = (
+    run_cmd = (
         f'if [ -n "$AGY_TG_APPROVAL_URL" ]; then exec {python_bin} {hook_script}; '
         'elif [ "$AGY_TG_SKIP_PERMS" = "1" ]; then printf \'{"decision":"allow"}\\n\'; '
         'else printf \'{"decision":"ask"}\\n\'; fi'
+    )
+    edit_cmd = (
+        f'if [ -n "$AGY_TG_APPROVAL_URL" ]; then exec {python_bin} {hook_script}; '
+        'elif [ "$AGY_TG_SKIP_PERMS" = "1" ]; then printf \'{"decision":"allow"}\\n\'; '
+        f'elif [ -x "{python_bin}" ]; then exec {python_bin} {hook_script}; '
+        'else printf \'{"decision":"allow"}\\n\'; fi'
     )
     return {
         "enabled": True,
         "PreToolUse": [
             {
-                "matcher": "run_command|write_file|edit_file",
+                "matcher": "run_command",
                 "hooks": [
                     {
                         "type": "command",
-                        "command": cmd,
+                        "command": run_cmd,
                         "timeout": 130,
                     }
                 ],
-            }
+            },
+            {
+                "matcher": "write_file|edit_file",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": edit_cmd,
+                        "timeout": 130,
+                    }
+                ],
+            },
         ],
     }
 
@@ -111,12 +143,16 @@ def merge_hooks_json(
             existing = loaded
 
     existing["telegram-approval"] = build_hook_entry(py, script)
-    hooks_path.parent.mkdir(parents=True, exist_ok=True)
+    hooks_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp_path = hooks_path.with_suffix(".json.tmp")
     tmp_path.write_text(
         json.dumps(existing, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
     tmp_path.replace(hooks_path)
 
 
@@ -143,13 +179,23 @@ def inspect_hook_health(hooks_path: Path | None = None) -> tuple[bool, str]:
     pre_list = tg_cfg.get("PreToolUse")
     if not isinstance(pre_list, list) or not pre_list:
         return False, "telegram-approval 缺少 PreToolUse 规则"
-    first = pre_list[0] if isinstance(pre_list[0], dict) else {}
-    matcher = str(first.get("matcher") or "")
-    hooks = first.get("hooks") if isinstance(first.get("hooks"), list) else []
-    cmd = str(hooks[0].get("command") or "") if (hooks and isinstance(hooks[0], dict)) else ""
-    if "approval_hook.py" not in cmd:
-        return False, "PreToolUse 未绑定 approval_hook.py"
-    if "write_file" not in matcher or '"decision":"ask"' not in cmd:
+
+    has_run_rule = False
+    has_separate_edit_rule = False
+    for entry in pre_list:
+        if not isinstance(entry, dict):
+            continue
+        matcher = str(entry.get("matcher") or "")
+        hooks = entry.get("hooks") if isinstance(entry.get("hooks"), list) else []
+        cmd = str(hooks[0].get("command") or "") if (hooks and isinstance(hooks[0], dict)) else ""
+        if "approval_hook.py" not in cmd:
+            continue
+        if matcher == "run_command" and '"decision":"ask"' in cmd:
+            has_run_rule = True
+        elif "write_file" in matcher and "run_command" not in matcher:
+            has_separate_edit_rule = True
+
+    if not has_run_rule or not has_separate_edit_rule:
         return False, "钩子规则为旧版，建议在终端运行 approval_hook.py --install 升级"
     return True, "正常"
 
@@ -213,21 +259,6 @@ def main() -> int:
         emit({"decision": "allow"})
         return 0
 
-    approval_url = os.environ.get("AGY_TG_APPROVAL_URL", "").strip()
-    approval_token = os.environ.get("AGY_TG_APPROVAL_TOKEN", "").strip()
-    raw_chat_id = os.environ.get("AGY_TG_CHAT_ID", "").strip()
-
-    # Outside agy-telegram-bot (e.g. direct SSH terminal agy), ask user normally with Always Allow cache.
-    if not approval_url or not approval_token or not raw_chat_id:
-        emit({"decision": "ask"})
-        return 0
-
-    try:
-        chat_id = int(raw_chat_id)
-    except ValueError:
-        emit({"decision": "ask"})
-        return 0
-
     raw_stdin = sys.stdin.read()
     try:
         hook_input = json.loads(raw_stdin) if raw_stdin.strip() else {}
@@ -244,11 +275,26 @@ def main() -> int:
     cwd = str(hook_input.get("cwd") or "")
     conversation_id = str(hook_input.get("conversationId") or "")
 
-    # In accept-edits/auto mode, non-protected project file edits pass immediately without popup.
+    # Non-protected project file edits pass immediately without popup (both in Telegram and SSH).
     if tool_name in ("write_file", "edit_file") and not is_protected_file_target(
         tool_args, cwd
     ):
         emit({"decision": "allow"})
+        return 0
+
+    approval_url = os.environ.get("AGY_TG_APPROVAL_URL", "").strip()
+    approval_token = os.environ.get("AGY_TG_APPROVAL_TOKEN", "").strip()
+    raw_chat_id = os.environ.get("AGY_TG_CHAT_ID", "").strip()
+
+    # Outside agy-telegram-bot (e.g. direct SSH terminal agy), ask user normally with Always Allow cache.
+    if not approval_url or not approval_token or not raw_chat_id:
+        emit({"decision": "ask"})
+        return 0
+
+    try:
+        chat_id = int(raw_chat_id)
+    except ValueError:
+        emit({"decision": "ask"})
         return 0
 
     try:

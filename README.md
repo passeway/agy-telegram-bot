@@ -47,6 +47,8 @@ vim .env
 - `AGY_WORKDIR`：默认工作目录（留空默认当前用户家目录）
 - `AGY_BIN`：`agy` 可执行文件路径（留空自动查找）
 - `AGY_MODELS`：自定义 `/model` 按钮列表（留空则自动执行 `agy models` 获取）
+- `ALLOW_UNSAFE_MODE`：是否允许在 Telegram 内开启 `unsafe` 免确认模式（默认 `false` 锁定）
+- `SESSION_IDLE_MINUTES`：常驻 `agy` 子进程空闲自动休眠释放内存的分钟数（默认 `60`）
 - `TELEGRAM_PROXY`：访问 Telegram API 的 HTTP/SOCKS5 代理地址
 
 ### 4. 启用 Telegram 命令与安全受控文件授权弹窗（可选，推荐）
@@ -57,7 +59,7 @@ vim .env
 .venv/bin/python approval_hook.py --install ~/.gemini/config/hooks.json
 ```
 
-> 说明：官方 `agy` 钩子注册在 `~/.gemini/config/hooks.json` 以在 `/cd` 切换任意目录时生效。钩子内置环境变量门控——在 Telegram 会话中处于 `accept-edits` / `auto` 模式时自动接管命令执行与受控配置修改审批（普通业务文件修改免弹窗放行）；在 SSH 终端直用 `agy` 时会在 shell 层直接返回 `{"decision":"ask"}` 保留终端原生确认与缓存体验。
+> 说明：官方 `agy` 钩子注册在 `~/.gemini/config/hooks.json` 以在 `/cd` 切换任意目录时生效。钩子拆分为 `run_command` 与 `write_file|edit_file` 两条独立规则——在 Telegram 会话处于 `accept-edits` / `auto` 模式时自动接管终端命令与受控配置/核心运行文件修改审批（普通业务文件修改免弹窗放行）；在 SSH 终端直用 `agy` 时普通文件修改保持流畅免确认，仅终端命令与受控文件修改走终端原生 `"ask"` 确认与缓存。
 
 ### 5. 注册 systemd 开机自启服务（自动初始化钩子与记忆模板）
 
