@@ -9,10 +9,11 @@ import logging
 import os
 import py_compile
 import re
+import secrets
 import signal
 import sys
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -95,7 +96,18 @@ UPLOAD_DIR = BASE_DIR / "uploads"
 MODEL_CACHE_TTL = 300.0
 APPROVAL_TIMEOUT = 120.0
 MEDIA_GROUP_DEBOUNCE_SECS = 0.5
+MAX_QUEUED_PROMPTS = 3
 _UNSET = object()
+
+
+@dataclass
+class _QueuedTurn:
+    item_id: str
+    update: Update
+    context: ContextTypes.DEFAULT_TYPE
+    prompt: str
+    preview: str
+    notice_msg: Any = None
 
 
 @dataclass
@@ -104,6 +116,7 @@ class _MediaGroupBatch:
     context: ContextTypes.DEFAULT_TYPE
     paths: list[Path] = field(default_factory=list)
     captions: list[str] = field(default_factory=list)
+    quote_text: str = ""
     in_flight: int = 0
     flush_task: asyncio.Task[None] | None = None
     rejected_busy: bool = False
@@ -172,6 +185,13 @@ class AgyTelegramBot:
             )
         except ValueError:
             self.upload_retention_days = 14
+        try:
+            idle_mins = max(
+                0, int(os.environ.get("SESSION_IDLE_MINUTES", "60").strip() or "60")
+            )
+        except ValueError:
+            idle_mins = 60
+        self.session_idle_timeout: float = idle_mins * 60.0
         UPLOAD_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         with suppress(OSError):
             os.chmod(UPLOAD_DIR, 0o700)
@@ -203,6 +223,7 @@ class AgyTelegramBot:
         self._prewarm_sem: asyncio.Semaphore = asyncio.Semaphore(3)
         self._subcmd_sem: asyncio.Semaphore = asyncio.Semaphore(3)
         self._media_groups: dict[tuple[int, str], _MediaGroupBatch] = {}
+        self.pending_queues: dict[int, deque[_QueuedTurn]] = defaultdict(deque)
         self._pending_cleanup_task: asyncio.Task[None] | None = None
         self._shutting_down: bool = False
         self._restart_requested: bool = False
@@ -360,13 +381,46 @@ class AgyTelegramBot:
 
     # ---------------- Background Maintenance & Approval Callback ----------------
 
+    async def _reap_idle_sessions(self) -> int:
+        """Close persistent agy child processes that have been idle past session_idle_timeout."""
+        if self.session_idle_timeout <= 0:
+            return 0
+        now = time.monotonic()
+        reaped = 0
+        for chat_id, session in list(self.sessions.items()):
+            if chat_id in self.running_chats or self.pending_queues.get(chat_id):
+                continue
+            lock = self.chat_locks[chat_id]
+            if lock.locked():
+                continue
+            if (now - session.last_active_at) < self.session_idle_timeout:
+                continue
+            async with lock:
+                cur = self.sessions.get(chat_id)
+                if (
+                    cur is None
+                    or chat_id in self.running_chats
+                    or self.pending_queues.get(chat_id)
+                    or (time.monotonic() - cur.last_active_at) < self.session_idle_timeout
+                ):
+                    continue
+                logger.info(
+                    "Hibernating idle agy session for chat=%s (idle %.0fs) to free RAM.",
+                    chat_id,
+                    time.monotonic() - cur.last_active_at,
+                )
+                await self._close_session(chat_id)
+                reaped += 1
+        return reaped
+
     async def _cleanup_stale_approvals(self) -> None:
-        """Periodically clean up stale pending approvals and expired uploads."""
+        """Periodically clean up stale approvals, idle sessions, and expired uploads."""
         last_upload_cleanup = time.monotonic()
         while not self._shutting_down:
             try:
                 await asyncio.sleep(60)  # Run every minute
                 self.approval_bridge.cleanup_stale(max_age_secs=300.0)
+                await self._reap_idle_sessions()
                 now = time.monotonic()
                 if (now - last_upload_cleanup) >= 86400:
                     await asyncio.to_thread(self._cleanup_old_uploads)
@@ -596,6 +650,7 @@ class AgyTelegramBot:
                 self.store.save()
 
             if state.done:
+                session.touch()
                 state.duration_seconds = time.monotonic() - turn_start
                 return state, False
 
@@ -622,6 +677,139 @@ class AgyTelegramBot:
                         last_preview = preview
                         last_edit_ts = now
 
+    @staticmethod
+    def _extract_reply_quote(msg: Any, max_chars: int = 1200) -> str:
+        """Extract quoted text from Telegram swipe-to-reply or partial text quote."""
+        if msg is None:
+            return ""
+        quote_obj = getattr(msg, "quote", None)
+        quote_txt = (getattr(quote_obj, "text", None) or "").strip()
+        if quote_txt:
+            return quote_txt[:max_chars] + ("…" if len(quote_txt) > max_chars else "")
+        reply = getattr(msg, "reply_to_message", None)
+        if reply is None:
+            return ""
+        raw = (
+            getattr(reply, "text", None) or getattr(reply, "caption", None) or ""
+        ).strip()
+        if not raw:
+            return ""
+        return raw[:max_chars] + ("…" if len(raw) > max_chars else "")
+
+    @classmethod
+    def _with_reply_quote(cls, msg: Any, prompt: str) -> str:
+        quoted = cls._extract_reply_quote(msg)
+        if not quoted:
+            return prompt
+        return f"[引用上下文]\n{quoted}\n\n[当前消息]\n{prompt}"
+
+    async def _retire_queue_notice(
+        self, notice_msg: Any, fallback_text: str | None = None
+    ) -> None:
+        if notice_msg is None:
+            return
+        delete_fn = getattr(notice_msg, "delete", None)
+        if fallback_text is None and callable(delete_fn):
+            try:
+                await delete_fn()
+                return
+            except Exception as exc:
+                logger.debug("Could not delete queue notice: %s", exc)
+        if fallback_text:
+            edit_fn = getattr(notice_msg, "edit_text", None)
+            if callable(edit_fn):
+                with suppress(TelegramError, Exception):
+                    await edit_fn(fallback_text, reply_markup=None)
+
+    async def _clear_chat_queue(
+        self, chat_id: int, reason: str = "🛑 已随会话操作取消排队"
+    ) -> int:
+        q = self.pending_queues.get(chat_id)
+        if not q:
+            return 0
+        items = list(q)
+        q.clear()
+        for item in items:
+            await self._retire_queue_notice(item.notice_msg, fallback_text=reason)
+        return len(items)
+
+    async def _enqueue_busy_prompt(
+        self,
+        chat_id: int,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        prompt: str,
+    ) -> None:
+        q = self.pending_queues[chat_id]
+        if len(q) >= MAX_QUEUED_PROMPTS:
+            await update.effective_message.reply_text(
+                f"⏳ 待办队列已满（最多排队 {MAX_QUEUED_PROMPTS} 条），请等待当前任务完成或发送 /stop 中断。"
+            )
+            return
+        item_id = secrets.token_hex(4)
+        preview = " ".join(prompt.split())
+        short_preview = preview[:60] + ("…" if len(preview) > 60 else "")
+        item = _QueuedTurn(
+            item_id=item_id,
+            update=update,
+            context=context,
+            prompt=prompt,
+            preview=short_preview,
+        )
+        q.append(item)
+        pos = len(q)
+        markup = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "❌ 取消排队", callback_data=f"queue:cancel:{item_id}"
+                    )
+                ]
+            ]
+        )
+        item.notice_msg = await self._reply_html_card(
+            update,
+            f"📥 <b>已加入待办队列</b>（第 <b>{pos}</b> 条）\n\n"
+            f"<blockquote><code>{_h(short_preview)}</code></blockquote>\n\n"
+            "<i>当前任务结束后将自动接着执行</i>",
+            reply_markup=markup,
+        )
+
+    async def on_queue_callback(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        query = update.callback_query
+        if not query:
+            return
+        if not self.is_allowed(update):
+            await query.answer("无权操作", show_alert=True)
+            return
+        chat = update.effective_chat
+        if not chat:
+            await query.answer()
+            return
+        parts = (query.data or "").split(":", 2)
+        if len(parts) != 3 or parts[1] != "cancel":
+            await query.answer()
+            return
+        target_id = parts[2]
+        q = self.pending_queues.get(chat.id)
+        removed = False
+        if q:
+            for item in list(q):
+                if item.item_id == target_id:
+                    q.remove(item)
+                    removed = True
+                    break
+        if removed:
+            await query.answer("已取消排队")
+            with suppress(TelegramError, Exception):
+                await query.edit_message_text("🗑️ 已取消该条排队消息。", reply_markup=None)
+        else:
+            await query.answer("该消息已开始执行或已处理", show_alert=True)
+            with suppress(TelegramError, Exception):
+                await query.edit_message_reply_markup(reply_markup=None)
+
     async def execute_prompt(
         self,
         update: Update,
@@ -630,161 +818,190 @@ class AgyTelegramBot:
     ) -> None:
         chat_id = update.effective_chat.id
         lock = self.chat_locks[chat_id]
-        if lock.locked():
-            await update.effective_message.reply_text(
-                "⏳ 当前会话正在执行任务，请等待完成，或发送 /stop 中断当前任务。"
-            )
+        if lock.locked() or chat_id in self.running_chats:
+            await self._enqueue_busy_prompt(chat_id, update, context, prompt)
             return
 
         async with lock:
-            cfg = self.store.get(chat_id)
-            stop_typing = asyncio.Event()
-            typing_task = asyncio.create_task(
-                self._typing_loop(context.bot, chat_id, stop_typing)
-            )
-            self.running_chats.add(chat_id)
-            self.cancelled_chats.discard(chat_id)
-            status_msg_box: list[Any] = [None]
-            is_compact = prompt.lstrip().startswith("/compact")
+            cur_update, cur_context, cur_prompt = update, context, prompt
+            while True:
+                was_cancelled = await self._run_single_prompt(
+                    chat_id, cur_update, cur_context, cur_prompt
+                )
+                if was_cancelled or self._shutting_down:
+                    await self._clear_chat_queue(chat_id)
+                    break
+                q = self.pending_queues.get(chat_id)
+                if not q:
+                    break
+                next_item = q.popleft()
+                await self._retire_queue_notice(next_item.notice_msg)
+                cur_update = next_item.update
+                cur_context = next_item.context
+                cur_prompt = next_item.prompt
 
+    async def _run_single_prompt(
+        self,
+        chat_id: int,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        prompt: str,
+    ) -> bool:
+        """Execute one locked prompt turn. Returns True if cancelled by /stop."""
+        cfg = self.store.get(chat_id)
+        stop_typing = asyncio.Event()
+        typing_task = asyncio.create_task(
+            self._typing_loop(context.bot, chat_id, stop_typing)
+        )
+        self.running_chats.add(chat_id)
+        self.cancelled_chats.discard(chat_id)
+        status_msg_box: list[Any] = [None]
+        is_compact = prompt.lstrip().startswith("/compact")
+        was_cancelled = False
+
+        try:
+            if is_compact:
+                status_msg_box[0] = await self.safe_reply_md(
+                    update, "📦 正在压缩会话上下文，保留核心记忆..."
+                )
+            session, reused = await self._get_or_start_session(chat_id, cfg)
             try:
-                if is_compact:
-                    status_msg_box[0] = await self.safe_reply_md(
-                        update, "📦 正在压缩会话上下文，保留核心记忆..."
-                    )
-                session, reused = await self._get_or_start_session(chat_id, cfg)
-                try:
-                    state, hit_eof = await self._run_turn(
-                        update, chat_id, cfg, prompt, session, status_msg_box
-                    )
-                except (BrokenPipeError, ConnectionResetError):
-                    hit_eof = True
-                    state = StreamState(conversation_id=cfg.conversation_id)
+                state, hit_eof = await self._run_turn(
+                    update, chat_id, cfg, prompt, session, status_msg_box
+                )
+            except (BrokenPipeError, ConnectionResetError):
+                hit_eof = True
+                state = StreamState(conversation_id=cfg.conversation_id)
 
-                # Only auto-restart a warm session if it died idle before any turn activity
-                if (
-                    hit_eof
-                    and reused
-                    and chat_id not in self.cancelled_chats
-                    and not state.has_turn_activity
-                ):
-                    logger.warning(
-                        "Idle warm agy session for chat=%s exited before turn activity; restarting once.",
-                        chat_id,
-                    )
-                    await self._close_session(chat_id)
-                    session = await self._start_session(chat_id, cfg)
-                    state, hit_eof = await self._run_turn(
-                        update, chat_id, cfg, prompt, session, status_msg_box
-                    )
+            # Only auto-restart a warm session if it died idle before any turn activity
+            if (
+                hit_eof
+                and reused
+                and chat_id not in self.cancelled_chats
+                and not state.has_turn_activity
+            ):
+                logger.warning(
+                    "Idle warm agy session for chat=%s exited before turn activity; restarting once.",
+                    chat_id,
+                )
+                await self._close_session(chat_id)
+                session = await self._start_session(chat_id, cfg)
+                state, hit_eof = await self._run_turn(
+                    update, chat_id, cfg, prompt, session, status_msg_box
+                )
 
-                if chat_id in self.cancelled_chats:
-                    await self._close_session(chat_id)
-                    if status_msg_box[0] is not None:
-                        await self.send_final_reply(
-                            update, status_msg_box[0], "🛑 任务已中断。"
-                        )
-                    return
+            if chat_id in self.cancelled_chats:
+                was_cancelled = True
+                await self._close_session(chat_id)
+                if status_msg_box[0] is not None:
+                    await self.send_final_reply(
+                        update, status_msg_box[0], "🛑 任务已中断。"
+                    )
+                return True
 
-                if hit_eof:
-                    with suppress(asyncio.TimeoutError, Exception):
-                        await asyncio.wait_for(session.proc.wait(), timeout=1.0)
-                    err_tail = "\n".join(list(session.stderr_lines)[-20:]).strip()
-                    rc = session.proc.returncode
-                    await self._close_session(chat_id)
-                    final_text = state.final_text()
+            if hit_eof:
+                with suppress(asyncio.TimeoutError, Exception):
+                    await asyncio.wait_for(session.proc.wait(), timeout=1.0)
+                err_tail = "\n".join(list(session.stderr_lines)[-20:]).strip()
+                rc = session.proc.returncode
+                await self._close_session(chat_id)
+                final_text = state.final_text()
+                if final_text == "(无输出)":
+                    tool_note = (
+                        f"\n已执行工具: {', '.join(state.tool_history[-5:])}"
+                        if state.tool_history
+                        else ""
+                    )
+                    final_text = (
+                        f"❌ agy 会话意外退出 (code={rc}):{tool_note}\n"
+                        f"{err_tail or '(无 stderr 输出)'}"
+                    )
+                elif not state.done:
+                    err_note = f"\n```\n{err_tail[-600:]}\n```" if err_tail else ""
+                    final_text = (
+                        f"{final_text}\n\n"
+                        f"⚠️ **注意：agy 会话在执行中途意外退出** (`code={rc}`)，"
+                        f"为避免重复副作用未自动重跑。{err_note}"
+                    )
+            else:
+                final_text = state.final_text()
+
+            ctx_stats: ContextStats | None = None
+            if (
+                not hit_eof
+                and not is_compact
+                and (not state.final_result or state.saw_step_error)
+                and cfg.conversation_id
+            ):
+                ctx_stats = await asyncio.to_thread(
+                    read_context_stats, cfg.conversation_id
+                )
+                fallback_note = format_empty_turn_fallback(ctx_stats, state)
+                if fallback_note:
                     if final_text == "(无输出)":
-                        tool_note = (
-                            f"\n已执行工具: {', '.join(state.tool_history[-5:])}"
-                            if state.tool_history
-                            else ""
-                        )
-                        final_text = (
-                            f"❌ agy 会话意外退出 (code={rc}):{tool_note}\n"
-                            f"{err_tail or '(无 stderr 输出)'}"
-                        )
-                    elif not state.done:
-                        err_note = f"\n```\n{err_tail[-600:]}\n```" if err_tail else ""
-                        final_text = (
-                            f"{final_text}\n\n"
-                            f"⚠️ **注意：agy 会话在执行中途意外退出** (`code={rc}`)，"
-                            f"为避免重复副作用未自动重跑。{err_note}"
-                        )
-                else:
-                    final_text = state.final_text()
+                        final_text = fallback_note
+                    else:
+                        final_text = f"{final_text}\n\n{fallback_note}"
 
-                ctx_stats: ContextStats | None = None
-                if (
-                    not hit_eof
-                    and not is_compact
-                    and (not state.final_result or state.saw_step_error)
-                    and cfg.conversation_id
-                ):
+            if (
+                is_compact
+                and not hit_eof
+                and not state.is_error
+                and not state.final_result
+                and not state.assistant_chunks
+            ):
+                if ctx_stats is None:
                     ctx_stats = await asyncio.to_thread(
                         read_context_stats, cfg.conversation_id
                     )
-                    fallback_note = format_empty_turn_fallback(ctx_stats, state)
-                    if fallback_note:
-                        if final_text == "(无输出)":
-                            final_text = fallback_note
-                        else:
-                            final_text = f"{final_text}\n\n{fallback_note}"
-
                 if (
-                    is_compact
-                    and not hit_eof
-                    and not state.is_error
-                    and not state.final_result
-                    and not state.assistant_chunks
+                    ctx_stats
+                    and ctx_stats.compacted_after_last_call
+                    and ctx_stats.pre_compact_context_tokens > 0
                 ):
-                    if ctx_stats is None:
-                        ctx_stats = await asyncio.to_thread(
-                            read_context_stats, cfg.conversation_id
-                        )
-                    if (
-                        ctx_stats
-                        and ctx_stats.compacted_after_last_call
-                        and ctx_stats.pre_compact_context_tokens > 0
-                    ):
-                        final_text = (
-                            "✅ **会话上下文已压缩**\n\n"
-                            f"> 上下文已从 `{format_tokens(ctx_stats.pre_compact_context_tokens)}` "
-                            f"压缩至摘要 `~{format_tokens(ctx_stats.context_tokens)}`，核心工作记忆已保留。"
-                        )
-                    else:
-                        final_text = (
-                            "✅ **会话上下文已压缩**\n\n"
-                            "> 历史对话已归纳为检查点摘要，核心工作记忆已保留。"
-                        )
+                    final_text = (
+                        "✅ **会话上下文已压缩**\n\n"
+                        f"> 上下文已从 `{format_tokens(ctx_stats.pre_compact_context_tokens)}` "
+                        f"压缩至摘要 `~{format_tokens(ctx_stats.context_tokens)}`，核心工作记忆已保留。"
+                    )
+                else:
+                    final_text = (
+                        "✅ **会话上下文已压缩**\n\n"
+                        "> 历史对话已归纳为检查点摘要，核心工作记忆已保留。"
+                    )
 
-                if cfg.verbose and not hit_eof and not state.is_error:
-                    if ctx_stats is None:
-                        ctx_stats = await asyncio.to_thread(
-                            read_context_stats, cfg.conversation_id
-                        )
-                    footer = format_turn_footer(ctx_stats, state, fallback_model=cfg.model)
-                    if footer:
-                        final_text = final_text + footer
+            if cfg.verbose and not hit_eof and not state.is_error:
+                if ctx_stats is None:
+                    ctx_stats = await asyncio.to_thread(
+                        read_context_stats, cfg.conversation_id
+                    )
+                footer = format_turn_footer(ctx_stats, state, fallback_model=cfg.model)
+                if footer:
+                    final_text = final_text + footer
 
-                await self.send_final_reply(update, status_msg_box[0], final_text)
+            await self.send_final_reply(update, status_msg_box[0], final_text)
+            return False
 
-            except FileNotFoundError:
-                await self.send_final_reply(
-                    update,
-                    status_msg_box[0],
-                    f"❌ 找不到 agy 可执行文件: {self.agy_bin}\n请检查 .env 中的 AGY_BIN 配置。",
-                )
-            except Exception as exc:
-                logger.exception("Error while running agy")
-                await self._close_session(chat_id)
-                await self.send_final_reply(
-                    update, status_msg_box[0], f"❌ 执行失败: {exc}"
-                )
-            finally:
-                self.running_chats.discard(chat_id)
-                self.cancelled_chats.discard(chat_id)
-                stop_typing.set()
-                typing_task.cancel()
+        except FileNotFoundError:
+            await self.send_final_reply(
+                update,
+                status_msg_box[0],
+                f"❌ 找不到 agy 可执行文件: {self.agy_bin}\n请检查 .env 中的 AGY_BIN 配置。",
+            )
+            return False
+        except Exception as exc:
+            logger.exception("Error while running agy")
+            await self._close_session(chat_id)
+            await self.send_final_reply(
+                update, status_msg_box[0], f"❌ 执行失败: {exc}"
+            )
+            return False
+        finally:
+            self.running_chats.discard(chat_id)
+            self.cancelled_chats.discard(chat_id)
+            stop_typing.set()
+            typing_task.cancel()
+            _ = was_cancelled
 
     # ---------------- Command Handlers ----------------
 
@@ -793,7 +1010,7 @@ class AgyTelegramBot:
             return
         help_text = (
             "▎<b>Antigravity 控制台</b>\n"
-            "<i>常驻会话已就绪 · 支持文字、图片与文件连续对话</i>\n\n"
+            "<i>常驻会话已就绪 · 支持文字、语音、图片、音视频与文件连续对话（支持引用追问与忙时自动排队）</i>\n\n"
             "▸ <b>会话控制</b>\n"
             "· /compact — 压缩当前上下文（保留记忆）\n"
             "· /learn — 沉淀经验到长期记忆或技能库\n"
@@ -823,6 +1040,7 @@ class AgyTelegramBot:
         chat_id = update.effective_chat.id
         if await self._reject_if_running(update, chat_id):
             return
+        await self._clear_chat_queue(chat_id)
         self.approval_bridge.clear_session_allowlist(chat_id)
         cfg = self.store.get(chat_id)
         cfg.conversation_id = None
@@ -834,10 +1052,16 @@ class AgyTelegramBot:
         if not self.is_allowed(update):
             return
         chat_id = update.effective_chat.id
+        cleared_q = await self._clear_chat_queue(chat_id, reason="🛑 已随 /stop 取消排队")
         await self.approval_bridge.cancel_for_chat(chat_id)
         session = self.sessions.get(chat_id)
         if chat_id not in self.running_chats or not session or not session.alive:
-            await update.effective_message.reply_text("当前没有正在运行的任务。")
+            if cleared_q:
+                await update.effective_message.reply_text(
+                    f"🛑 已清空 {cleared_q} 条待办排队消息。"
+                )
+            else:
+                await update.effective_message.reply_text("当前没有正在运行的任务。")
             return
         self.cancelled_chats.add(chat_id)
         try:
@@ -854,7 +1078,10 @@ class AgyTelegramBot:
                     pass
 
         asyncio.create_task(_force_kill_if_stuck())
-        await update.effective_message.reply_text("🛑 已发送中断信号，正在停止当前任务...")
+        q_note = f"（同时清空 {cleared_q} 条排队消息）" if cleared_q else ""
+        await update.effective_message.reply_text(
+            f"🛑 已发送中断信号，正在停止当前任务{q_note}..."
+        )
 
     def _build_status_card(
         self, chat_id: int, ctx_stats: ContextStats | None | object = _UNSET
@@ -862,8 +1089,9 @@ class AgyTelegramBot:
         cfg = self.store.get(chat_id)
         session = self.sessions.get(chat_id)
         prewarm_task = self._prewarm_tasks.get(chat_id)
+        q_len = len(self.pending_queues.get(chat_id) or ())
         if chat_id in self.running_chats:
-            run_state = "🔵 处理中"
+            run_state = f"🔵 处理中（排队 {q_len} 条）" if q_len else "🔵 处理中"
         elif session and session.alive:
             run_state = "🟢 在线 · 已就绪"
         elif prewarm_task and not prewarm_task.done():
@@ -1005,7 +1233,7 @@ class AgyTelegramBot:
             await query.answer()
         elif action == "settings":
             cfg = self.store.get(chat_id)
-            text, markup = self._build_settings_card(cfg)
+            text, markup = self._build_settings_card(cfg, chat_id=chat_id)
             await query.answer()
         else:
             cfg = self.store.get(chat_id)
@@ -1792,47 +2020,71 @@ class AgyTelegramBot:
             if "Message is not modified" not in str(exc):
                 logger.debug("Model select edit ignored: %s", exc)
 
-    def _build_settings_card(self, cfg: ChatConfig) -> tuple[str, InlineKeyboardMarkup]:
+    def _build_settings_card(
+        self, cfg: ChatConfig, chat_id: int | None = None
+    ) -> tuple[str, InlineKeyboardMarkup]:
         cur_mode = "unsafe" if cfg.skip_permissions else cfg.mode
         sandbox_str = "开启" if cfg.sandbox else "关闭"
         verbose_str = "开启" if cfg.verbose else "关闭"
+        allowed_cmds = (
+            self.approval_bridge.get_session_allowlist(chat_id)
+            if chat_id is not None
+            else []
+        )
+        allow_summary = f"\n会话放行  <code>{len(allowed_cmds)} 项</code>" if chat_id is not None else ""
+        if allowed_cmds:
+            shown = ", ".join(f"<code>{_h(k)}</code>" for k in allowed_cmds[:12])
+            more = f" <i>等共 {len(allowed_cmds)} 项</i>" if len(allowed_cmds) > 12 else ""
+            allow_block = f"\n\n▸ <b>本会话已放行命令</b>\n· {shown}{more}"
+        else:
+            allow_block = ""
+
         text = (
             "▎<b>权限与运行开关</b>\n\n"
             f"<blockquote>权限模式  <code>{_h(cur_mode)}</code>\n"
             f"终端沙箱  <code>{sandbox_str}</code>\n"
-            f"详细进度  <code>{verbose_str}</code></blockquote>\n\n"
+            f"详细进度  <code>{verbose_str}</code>{allow_summary}</blockquote>\n\n"
             "▸ <b>模式说明</b>\n"
             "· <code>accept-edits</code> — 改文件自动放行，命令走按钮授权\n"
             "· <code>auto</code> — 由 agy 按风险自动判断\n"
             "· <code>plan</code> — 只读规划，不修改任何文件\n"
-            "· <code>unsafe</code> — 全自动免确认执行"
+            f"· <code>unsafe</code> — 全自动免确认执行{allow_block}"
         )
 
         def _m_btn(name: str) -> InlineKeyboardButton:
             mark = "✅ " if cur_mode == name else ""
             return InlineKeyboardButton(f"{mark}{name}", callback_data=f"cfg:mode:{name}")
 
-        markup = InlineKeyboardMarkup(
+        rows: list[list[InlineKeyboardButton]] = [
+            [_m_btn("accept-edits"), _m_btn("auto")],
+            [_m_btn("plan"), _m_btn("unsafe")],
             [
-                [_m_btn("accept-edits"), _m_btn("auto")],
-                [_m_btn("plan"), _m_btn("unsafe")],
+                InlineKeyboardButton(
+                    f"🛡️ 沙箱: {'开' if cfg.sandbox else '关'}",
+                    callback_data="cfg:toggle:sandbox",
+                ),
+                InlineKeyboardButton(
+                    f"📋 详细进度: {'开' if cfg.verbose else '关'}",
+                    callback_data="cfg:toggle:verbose",
+                ),
+            ],
+        ]
+        if allowed_cmds:
+            rows.append(
                 [
                     InlineKeyboardButton(
-                        f"🛡️ 沙箱: {'开' if cfg.sandbox else '关'}",
-                        callback_data="cfg:toggle:sandbox",
-                    ),
-                    InlineKeyboardButton(
-                        f"📋 详细进度: {'开' if cfg.verbose else '关'}",
-                        callback_data="cfg:toggle:verbose",
-                    ),
-                ],
-                [
-                    InlineKeyboardButton("📊 状态面板", callback_data="status:refresh"),
-                    InlineKeyboardButton("🔄 重启机器人", callback_data="cfg:restart:ask"),
-                ],
+                        f"🧹 清空已放行命令 ({len(allowed_cmds)})",
+                        callback_data="cfg:allowlist:clear",
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton("📊 状态面板", callback_data="status:refresh"),
+                InlineKeyboardButton("🔄 重启机器人", callback_data="cfg:restart:ask"),
             ]
         )
-        return text, markup
+        return text, InlineKeyboardMarkup(rows)
 
     async def on_settings_callback(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -1886,6 +2138,9 @@ class AgyTelegramBot:
             cfg.verbose = not cfg.verbose
             self.store.save()
             toast = f"详细进度已{'开启' if cfg.verbose else '关闭'}"
+        elif kind == "allowlist" and val == "clear":
+            self.approval_bridge.clear_session_allowlist(chat_id)
+            toast = "已清空本会话放行命令"
         elif kind == "restart" and val == "ask":
             await query.answer()
             confirm_markup = InlineKeyboardMarkup(
@@ -1945,14 +2200,8 @@ class AgyTelegramBot:
         if need_restart_session:
             await self._restart_session_bg(chat_id)
 
-        text, markup = self._build_settings_card(cfg)
-        try:
-            await query.edit_message_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=markup
-            )
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                logger.debug("Settings card edit ignored: %s", exc)
+        text, markup = self._build_settings_card(cfg, chat_id=chat_id)
+        await self._edit_html_card(query, text, reply_markup=markup)
 
     async def cmd_mode(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.is_allowed(update):
@@ -1961,10 +2210,8 @@ class AgyTelegramBot:
         cfg = self.store.get(chat_id)
         valid = ("auto", "accept-edits", "plan", "unsafe")
         if not context.args:
-            text, markup = self._build_settings_card(cfg)
-            await update.effective_message.reply_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=markup
-            )
+            text, markup = self._build_settings_card(cfg, chat_id=chat_id)
+            await self._reply_html_card(update, text, reply_markup=markup)
             return
         val = context.args[0].strip().lower()
         if val not in valid:
@@ -1993,10 +2240,8 @@ class AgyTelegramBot:
         chat_id = update.effective_chat.id
         cfg = self.store.get(chat_id)
         if not context.args:
-            text, markup = self._build_settings_card(cfg)
-            await update.effective_message.reply_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=markup
-            )
+            text, markup = self._build_settings_card(cfg, chat_id=chat_id)
+            await self._reply_html_card(update, text, reply_markup=markup)
             return
         val = context.args[0].strip().lower()
         if val in ("on", "true", "1"):
@@ -2021,10 +2266,8 @@ class AgyTelegramBot:
         chat_id = update.effective_chat.id
         cfg = self.store.get(chat_id)
         if not context.args:
-            text, markup = self._build_settings_card(cfg)
-            await update.effective_message.reply_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=markup
-            )
+            text, markup = self._build_settings_card(cfg, chat_id=chat_id)
+            await self._reply_html_card(update, text, reply_markup=markup)
             return
         val = context.args[0].strip().lower()
         if val in ("on", "true", "1"):
@@ -2285,10 +2528,12 @@ class AgyTelegramBot:
     async def on_text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.is_allowed(update) or not update.effective_message:
             return
-        text = (update.effective_message.text or "").strip()
+        msg = update.effective_message
+        text = (msg.text or "").strip()
         if not text:
             return
-        await self.execute_prompt(update, context, text)
+        prompt = self._with_reply_quote(msg, text)
+        await self.execute_prompt(update, context, prompt)
 
     async def on_passthrough_command(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -2325,21 +2570,32 @@ class AgyTelegramBot:
                 f"用户通过 Telegram 批量发送了 {len(batch.paths)} 个文件，已保存到本地路径:\n{paths_str}\n"
                 f"用户说明: {combined_caption or '请一并查看并分析这些文件。'}"
             )
+        if batch.quote_text:
+            prompt = f"[引用上下文]\n{batch.quote_text}\n\n[当前消息]\n{prompt}"
         await self.execute_prompt(batch.update, batch.context, prompt)
 
     async def on_media(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not self.is_allowed(update) or not update.effective_message:
             return
         msg = update.effective_message
-        if not (msg.document or msg.photo):
+        doc = getattr(msg, "document", None)
+        photos = getattr(msg, "photo", None)
+        voice = getattr(msg, "voice", None)
+        audio = getattr(msg, "audio", None)
+        video = getattr(msg, "video", None)
+        video_note = getattr(msg, "video_note", None)
+        if not (doc or photos or voice or audio or video or video_note):
             return
         chat_id = update.effective_chat.id
         group_id = getattr(msg, "media_group_id", None)
+        queue_full = self._is_chat_busy(chat_id) and (
+            len(self.pending_queues.get(chat_id) or ()) >= MAX_QUEUED_PROMPTS
+        )
 
         if group_id:
             key = (chat_id, str(group_id))
             batch = self._media_groups.get(key)
-            if self._is_chat_busy(chat_id):
+            if queue_full:
                 if batch is None:
                     err_batch = _MediaGroupBatch(
                         update=update, context=context, rejected_busy=True
@@ -2348,28 +2604,68 @@ class AgyTelegramBot:
                     err_batch.flush_task = asyncio.create_task(
                         self._flush_media_group(chat_id, str(group_id))
                     )
-                    await self._reject_if_running(update, chat_id)
+                    await msg.reply_text(
+                        f"⏳ 待办队列已满（最多排队 {MAX_QUEUED_PROMPTS} 条），请等待当前任务完成或发送 /stop 中断。"
+                    )
                 return
-        else:
-            if await self._reject_if_running(update, chat_id):
-                return
-
-        if msg.document:
-            file_size = msg.document.file_size or 0
-            if file_size > MAX_UPLOAD_BYTES:
-                size_mb = file_size / (1024 * 1024)
-                await msg.reply_text(
-                    f"❌ 文件过大（{size_mb:.1f} MB，超出 Telegram Bot 20 MB 下载上限），请压缩后再发送或直接在服务器路径读取。"
-                )
-                return
-            safe_name = sanitize_upload_filename(
-                msg.document.file_name, fallback=f"doc_{msg.message_id}"
+        elif queue_full:
+            await msg.reply_text(
+                f"⏳ 待办队列已满（最多排队 {MAX_QUEUED_PROMPTS} 条），请等待当前任务完成或发送 /stop 中断。"
             )
-            file_obj = msg.document
+            return
+
+        default_instruction = "请查看并分析这个文件。"
+        kind_label = "文件"
+        if doc:
+            file_size = getattr(doc, "file_size", 0) or 0
+            file_obj = doc
+            safe_name = sanitize_upload_filename(
+                getattr(doc, "file_name", None), fallback=f"doc_{msg.message_id}"
+            )
             rel_name = f"{int(time.time())}_{msg.message_id}_{safe_name}"
-        else:
-            file_obj = msg.photo[-1]
+        elif photos:
+            file_obj = photos[-1]
+            file_size = getattr(file_obj, "file_size", 0) or 0
             rel_name = f"{int(time.time())}_photo_{msg.message_id}.jpg"
+        elif voice:
+            file_obj = voice
+            file_size = getattr(voice, "file_size", 0) or 0
+            rel_name = f"{int(time.time())}_voice_{msg.message_id}.ogg"
+            kind_label = "语音消息"
+            default_instruction = "请读取这段语音音频理解用户的口述指令，并直接回复或执行对应操作。"
+        elif audio:
+            file_obj = audio
+            file_size = getattr(audio, "file_size", 0) or 0
+            safe_name = sanitize_upload_filename(
+                getattr(audio, "file_name", None),
+                fallback=f"audio_{msg.message_id}.mp3",
+            )
+            rel_name = f"{int(time.time())}_{msg.message_id}_{safe_name}"
+            kind_label = "音频文件"
+            default_instruction = "请读取并分析这段音频文件。"
+        elif video:
+            file_obj = video
+            file_size = getattr(video, "file_size", 0) or 0
+            safe_name = sanitize_upload_filename(
+                getattr(video, "file_name", None),
+                fallback=f"video_{msg.message_id}.mp4",
+            )
+            rel_name = f"{int(time.time())}_{msg.message_id}_{safe_name}"
+            kind_label = "视频文件"
+            default_instruction = "请查看并分析这段视频文件。"
+        else:
+            file_obj = video_note
+            file_size = getattr(video_note, "file_size", 0) or 0
+            rel_name = f"{int(time.time())}_videonote_{msg.message_id}.mp4"
+            kind_label = "视频消息"
+            default_instruction = "请查看这段视频消息并按内容回应。"
+
+        if file_size > MAX_UPLOAD_BYTES:
+            size_mb = file_size / (1024 * 1024)
+            await msg.reply_text(
+                f"❌ 文件过大（{size_mb:.1f} MB，超出 Telegram Bot 20 MB 下载上限），请压缩后再发送或直接在服务器路径读取。"
+            )
+            return
 
         chat_upload_dir = UPLOAD_DIR / str(chat_id)
         chat_upload_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2384,6 +2680,8 @@ class AgyTelegramBot:
             if batch_ref is None:
                 batch_ref = _MediaGroupBatch(update=update, context=context)
                 self._media_groups[key] = batch_ref
+            if not batch_ref.quote_text:
+                batch_ref.quote_text = self._extract_reply_quote(msg)
             if batch_ref.flush_task and not batch_ref.flush_task.done():
                 batch_ref.flush_task.cancel()
             batch_ref.in_flight += 1
@@ -2406,7 +2704,7 @@ class AgyTelegramBot:
             await msg.reply_text(f"❌ 下载或保存附件失败: {exc}")
             return
         else:
-            caption = (msg.caption or "").strip()
+            caption = (getattr(msg, "caption", None) or "").strip()
             if batch_ref is not None:
                 batch_ref.paths.append(dest)
                 if caption:
@@ -2425,11 +2723,12 @@ class AgyTelegramBot:
         if group_id:
             return
 
-        caption = (msg.caption or "").strip()
+        caption = (getattr(msg, "caption", None) or "").strip()
         prompt = (
-            f"用户通过 Telegram 发送了一个文件，已保存到本地路径: {dest}\n"
-            f"用户说明: {caption or '请查看并分析这个文件。'}"
+            f"用户通过 Telegram 发送了一个{kind_label}，已保存到本地路径: {dest}\n"
+            f"用户说明: {caption or default_instruction}"
         )
+        prompt = self._with_reply_quote(msg, prompt)
         await self.execute_prompt(update, context, prompt)
 
     def _cleanup_old_uploads(self) -> None:
@@ -2541,6 +2840,7 @@ class AgyTelegramBot:
             if batch.flush_task and not batch.flush_task.done():
                 batch.flush_task.cancel()
         self._media_groups.clear()
+        self.pending_queues.clear()
         if self._pending_cleanup_task and not self._pending_cleanup_task.done():
             self._pending_cleanup_task.cancel()
             try:
@@ -2589,7 +2889,16 @@ class AgyTelegramBot:
         app.add_handler(CallbackQueryHandler(self.on_memory_callback, pattern=r"^memory:"))
         app.add_handler(CallbackQueryHandler(self.on_context_callback, pattern=r"^context:"))
         app.add_handler(CallbackQueryHandler(self.on_approval_callback, pattern=r"^approve:"))
-        app.add_handler(MessageHandler(filters.Document.ALL | filters.PHOTO, self.on_media))
+        app.add_handler(CallbackQueryHandler(self.on_queue_callback, pattern=r"^queue:"))
+        media_filter = (
+            filters.Document.ALL
+            | filters.PHOTO
+            | filters.VOICE
+            | filters.AUDIO
+            | filters.VIDEO
+            | filters.VIDEO_NOTE
+        )
+        app.add_handler(MessageHandler(media_filter, self.on_media))
         app.add_handler(MessageHandler(filters.COMMAND, self.on_passthrough_command))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.on_text))
 

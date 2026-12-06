@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import signal
+import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import asdict, dataclass
@@ -219,8 +220,12 @@ class PersistentSession:
 
     def __init__(self, proc: asyncio.subprocess.Process) -> None:
         self.proc = proc
+        self.last_active_at: float = time.monotonic()
         self.stderr_lines: deque[str] = deque(maxlen=50)
         self.stderr_task: asyncio.Task[None] = asyncio.create_task(self._drain_stderr())
+
+    def touch(self) -> None:
+        self.last_active_at = time.monotonic()
 
     @property
     def alive(self) -> bool:
@@ -241,6 +246,7 @@ class PersistentSession:
     async def send_turn(self, prompt: str) -> None:
         if self.proc.stdin is None or not self.alive:
             raise BrokenPipeError("Persistent agy session is not running")
+        self.touch()
         payload = json.dumps(
             {"event": "user", "message": {"content": prompt}},
             ensure_ascii=False,

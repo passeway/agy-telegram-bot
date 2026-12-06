@@ -53,6 +53,9 @@ class ApprovalBridge:
     def clear_session_allowlist(self, chat_id: int) -> None:
         self.session_allowed_cmds.pop(chat_id, None)
 
+    def get_session_allowlist(self, chat_id: int) -> list[str]:
+        return sorted(self.session_allowed_cmds.get(chat_id, set()))
+
     def inject_env(self, env: dict[str, str], chat_id: int, enabled: bool) -> None:
         if enabled and self.url:
             env["AGY_TG_APPROVAL_URL"] = self.url

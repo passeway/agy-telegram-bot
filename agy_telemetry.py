@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,6 +17,9 @@ from stream_parser import StreamState
 logger = logging.getLogger("agy-telegram-bot")
 
 AGY_BRAIN_DIR = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+_TELEMETRY_CACHE_MAX = 64
+_CONTEXT_STATS_CACHE: dict[str, tuple[int, int, "ContextStats | None"]] = {}
+_SESSION_SUMMARY_CACHE: dict[str, tuple[int, int, "SessionSummary"]] = {}
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 MODEL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._:/-]{1,63}$")
@@ -803,8 +806,15 @@ def read_context_stats(
         return None
     root = brain_dir if brain_dir is not None else AGY_BRAIN_DIR
     transcript_path = root / cid / ".system_generated" / "logs" / "transcript.jsonl"
-    if not transcript_path.is_file():
+    try:
+        st = transcript_path.stat()
+    except OSError:
         return None
+
+    cache_key = str(transcript_path)
+    cached = _CONTEXT_STATS_CACHE.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return replace(cached[2]) if cached[2] is not None else None
 
     stats = ContextStats(conversation_id=cid)
     try:
@@ -885,11 +895,19 @@ def read_context_stats(
         logger.debug("Failed to read transcript %s: %s", transcript_path, exc)
         return None
 
-    return (
+    result = (
         stats
         if (stats.model_calls > 0 or stats.user_turns > 0 or stats.checkpoints > 0)
         else None
     )
+    if len(_CONTEXT_STATS_CACHE) >= _TELEMETRY_CACHE_MAX and cache_key not in _CONTEXT_STATS_CACHE:
+        _CONTEXT_STATS_CACHE.pop(next(iter(_CONTEXT_STATS_CACHE)), None)
+    _CONTEXT_STATS_CACHE[cache_key] = (
+        st.st_mtime_ns,
+        st.st_size,
+        replace(result) if result is not None else None,
+    )
+    return result
 
 
 def list_recent_sessions(
@@ -900,19 +918,17 @@ def list_recent_sessions(
     if not root.is_dir():
         return []
 
-    candidates: list[tuple[float, str, Path]] = []
+    candidates: list[tuple[float, int, int, str, Path]] = []
     try:
         for child in root.iterdir():
             if not child.is_dir():
                 continue
             transcript = child / ".system_generated" / "logs" / "transcript.jsonl"
-            if not transcript.is_file():
-                continue
             try:
-                mtime = transcript.stat().st_mtime
+                st = transcript.stat()
             except OSError:
                 continue
-            candidates.append((mtime, child.name, transcript))
+            candidates.append((st.st_mtime, st.st_mtime_ns, st.st_size, child.name, transcript))
     except OSError as exc:
         logger.debug("Failed to scan brain dir %s: %s", root, exc)
         return []
@@ -920,7 +936,13 @@ def list_recent_sessions(
     candidates.sort(key=lambda item: item[0], reverse=True)
     summaries: list[SessionSummary] = []
 
-    for mtime, cid, transcript_path in candidates[: max(1, limit)]:
+    for mtime, mtime_ns, fsize, cid, transcript_path in candidates[: max(1, limit)]:
+        cache_key = str(transcript_path)
+        cached = _SESSION_SUMMARY_CACHE.get(cache_key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == fsize:
+            summaries.append(replace(cached[2], updated_ts=mtime))
+            continue
+
         summary = SessionSummary(conversation_id=cid, updated_ts=mtime)
         try:
             with transcript_path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -962,6 +984,9 @@ def list_recent_sessions(
                             summary.last_model = model_val.strip()
         except OSError:
             continue
+        if len(_SESSION_SUMMARY_CACHE) >= _TELEMETRY_CACHE_MAX and cache_key not in _SESSION_SUMMARY_CACHE:
+            _SESSION_SUMMARY_CACHE.pop(next(iter(_SESSION_SUMMARY_CACHE)), None)
+        _SESSION_SUMMARY_CACHE[cache_key] = (mtime_ns, fsize, replace(summary))
         summaries.append(summary)
 
     return summaries

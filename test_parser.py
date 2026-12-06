@@ -1276,7 +1276,9 @@ class TestBotHelpers(unittest.TestCase):
                 bot.execute_prompt = AsyncMock()  # type: ignore[method-assign]
 
                 async def _run() -> None:
-                    # 1. Busy chat rejects BEFORE downloading file
+                    # 1. Busy chat with full queue rejects BEFORE downloading file
+                    from bot import _QueuedTurn, MAX_QUEUED_PROMPTS
+
                     get_file_mock = AsyncMock()
                     busy_msg = SimpleNamespace(
                         message_id=101,
@@ -1294,10 +1296,15 @@ class TestBotHelpers(unittest.TestCase):
                         effective_message=busy_msg,
                     )
                     bot.running_chats.add(42)
+                    for q_i in range(MAX_QUEUED_PROMPTS):
+                        bot.pending_queues[42].append(
+                            _QueuedTurn(f"q{q_i}", busy_upd, SimpleNamespace(), "x", "x")
+                        )
                     try:
                         await bot.on_media(busy_upd, SimpleNamespace())
                     finally:
                         bot.running_chats.discard(42)
+                        bot.pending_queues[42].clear()
                     get_file_mock.assert_not_awaited()
                     busy_msg.reply_text.assert_awaited_once()
 
@@ -1515,6 +1522,243 @@ class TestBotHelpers(unittest.TestCase):
                 reply_mock.assert_awaited_once()
                 st_msg2.delete.assert_awaited_once()
                 st_msg2.edit_text.assert_not_awaited()
+
+            asyncio.run(_run())
+        finally:
+            if old_token is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = old_token
+            if old_users is None:
+                os.environ.pop("ALLOWED_USER_IDS", None)
+            else:
+                os.environ["ALLOWED_USER_IDS"] = old_users
+
+    def test_reply_quote_and_voice_video_media_support(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        import bot as bot_mod
+
+        old_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        old_users = os.environ.get("ALLOWED_USER_IDS")
+        old_upload_dir = bot_mod.UPLOAD_DIR
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TESTTOKEN"
+            os.environ["ALLOWED_USER_IDS"] = "42"
+            with tempfile.TemporaryDirectory() as tmp:
+                bot_mod.UPLOAD_DIR = Path(tmp) / "uploads"
+                bot = AgyTelegramBot()
+                bot.execute_prompt = AsyncMock()  # type: ignore[method-assign]
+
+                async def _run() -> None:
+                    # 1. Swipe-to-reply quote context on text message
+                    msg_q = SimpleNamespace(
+                        text="把上面这个函数改成异步",
+                        quote=None,
+                        reply_to_message=SimpleNamespace(
+                            text="def fetch_data():\n    return requests.get(url)"
+                        ),
+                    )
+                    upd_q = SimpleNamespace(
+                        effective_user=SimpleNamespace(id=42, username="owner"),
+                        effective_chat=SimpleNamespace(id=42),
+                        effective_message=msg_q,
+                    )
+                    await bot.on_text(upd_q, SimpleNamespace())
+                    sent_prompt = bot.execute_prompt.call_args.args[2]
+                    self.assertIn("[引用上下文]", sent_prompt)
+                    self.assertIn("def fetch_data()", sent_prompt)
+                    self.assertIn("把上面这个函数改成异步", sent_prompt)
+
+                    # 2. Voice message (.ogg) support
+                    bot.execute_prompt.reset_mock()
+
+                    async def _fake_get_file() -> Any:
+                        async def _dl(custom_path: str) -> None:
+                            Path(custom_path).write_bytes(b"ogg-audio")
+
+                        return SimpleNamespace(download_to_drive=_dl)
+
+                    voice_msg = SimpleNamespace(
+                        message_id=301,
+                        media_group_id=None,
+                        document=None,
+                        photo=None,
+                        voice=SimpleNamespace(file_size=4096, get_file=_fake_get_file),
+                        audio=None,
+                        video=None,
+                        video_note=None,
+                        caption="",
+                        quote=SimpleNamespace(text="报错行号 42"),
+                        reply_to_message=None,
+                        reply_text=AsyncMock(),
+                    )
+                    upd_v = SimpleNamespace(
+                        effective_user=SimpleNamespace(id=42, username="owner"),
+                        effective_chat=SimpleNamespace(id=42),
+                        effective_message=voice_msg,
+                    )
+                    await bot.on_media(upd_v, SimpleNamespace())
+                    bot.execute_prompt.assert_awaited_once()
+                    v_prompt = bot.execute_prompt.call_args.args[2]
+                    self.assertIn("语音消息", v_prompt)
+                    self.assertIn("_voice_301.ogg", v_prompt)
+                    self.assertIn("口述指令", v_prompt)
+                    self.assertIn("报错行号 42", v_prompt)
+
+                asyncio.run(_run())
+        finally:
+            bot_mod.UPLOAD_DIR = old_upload_dir
+            if old_token is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = old_token
+            if old_users is None:
+                os.environ.pop("ALLOWED_USER_IDS", None)
+            else:
+                os.environ["ALLOWED_USER_IDS"] = old_users
+
+    def test_busy_queue_drain_and_cancel_callback(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        old_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        old_users = os.environ.get("ALLOWED_USER_IDS")
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TESTTOKEN"
+            os.environ["ALLOWED_USER_IDS"] = "42"
+            bot = AgyTelegramBot()
+
+            executed: list[str] = []
+            turn1_started = asyncio.Event()
+            release_turn1 = asyncio.Event()
+
+            async def _fake_single(
+                chat_id: int, upd: Any, ctx: Any, prompt: str
+            ) -> bool:
+                executed.append(prompt)
+                if prompt == "第一条":
+                    bot.running_chats.add(chat_id)
+                    turn1_started.set()
+                    await release_turn1.wait()
+                    bot.running_chats.discard(chat_id)
+                return False
+
+            bot._run_single_prompt = _fake_single  # type: ignore[method-assign]
+
+            async def _run() -> None:
+                def _mk_upd() -> Any:
+                    notice = SimpleNamespace(delete=AsyncMock(), edit_text=AsyncMock())
+                    return SimpleNamespace(
+                        effective_user=SimpleNamespace(id=42, username="owner"),
+                        effective_chat=SimpleNamespace(id=42),
+                        effective_message=SimpleNamespace(
+                            reply_text=AsyncMock(return_value=notice)
+                        ),
+                    )
+
+                ctx = SimpleNamespace()
+                u1, u2, u3 = _mk_upd(), _mk_upd(), _mk_upd()
+
+                t1 = asyncio.create_task(bot.execute_prompt(u1, ctx, "第一条"))
+                await turn1_started.wait()
+
+                # Enqueue 2nd and 3rd while 1st is running
+                await bot.execute_prompt(u2, ctx, "第二条将被取消")
+                await bot.execute_prompt(u3, ctx, "第三条自动接续")
+                self.assertEqual(len(bot.pending_queues[42]), 2)
+
+                # Cancel 2nd item via inline button callback
+                cancel_id = bot.pending_queues[42][0].item_id
+                cb_query = SimpleNamespace(
+                    data=f"queue:cancel:{cancel_id}",
+                    answer=AsyncMock(),
+                    edit_message_text=AsyncMock(),
+                    edit_message_reply_markup=AsyncMock(),
+                )
+                cb_upd = SimpleNamespace(
+                    effective_user=SimpleNamespace(id=42, username="owner"),
+                    effective_chat=SimpleNamespace(id=42),
+                    callback_query=cb_query,
+                )
+                await bot.on_queue_callback(cb_upd, ctx)
+                self.assertEqual(len(bot.pending_queues[42]), 1)
+
+                release_turn1.set()
+                await t1
+                self.assertEqual(executed, ["第一条", "第三条自动接续"])
+                self.assertEqual(len(bot.pending_queues[42]), 0)
+
+            asyncio.run(_run())
+        finally:
+            if old_token is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = old_token
+            if old_users is None:
+                os.environ.pop("ALLOWED_USER_IDS", None)
+            else:
+                os.environ["ALLOWED_USER_IDS"] = old_users
+
+    def test_idle_session_hibernation_and_allowlist_settings_card(self) -> None:
+        import time as time_mod
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        old_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        old_users = os.environ.get("ALLOWED_USER_IDS")
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TESTTOKEN"
+            os.environ["ALLOWED_USER_IDS"] = "42"
+            bot = AgyTelegramBot()
+            bot.session_idle_timeout = 60.0
+
+            closed_chats: list[int] = []
+
+            async def _fake_close(cid: int, force: bool = False) -> None:
+                bot.sessions.pop(cid, None)
+                closed_chats.append(cid)
+
+            bot._close_session = _fake_close  # type: ignore[method-assign]
+
+            async def _run() -> None:
+                now = time_mod.monotonic()
+                bot.sessions[42] = SimpleNamespace(  # type: ignore[assignment]
+                    alive=True, last_active_at=now - 120.0
+                )
+                bot.sessions[43] = SimpleNamespace(  # type: ignore[assignment]
+                    alive=True, last_active_at=now - 10.0
+                )
+                reaped = await bot._reap_idle_sessions()
+                self.assertEqual(reaped, 1)
+                self.assertEqual(closed_chats, [42])
+                self.assertIn(43, bot.sessions)
+
+                # Settings card displays session allowlist and clear button works
+                bot.approval_bridge.session_allowed_cmds[42].update({"git status", "free"})
+                cfg = bot.store.get(42)
+                card_text, card_markup = bot._build_settings_card(cfg, chat_id=42)
+                self.assertIn("会话放行  <code>2 项</code>", card_text)
+                self.assertIn("git status", card_text)
+                all_cbs = [
+                    btn.callback_data
+                    for row in card_markup.inline_keyboard
+                    for btn in row
+                ]
+                self.assertIn("cfg:allowlist:clear", all_cbs)
+
+                q = SimpleNamespace(
+                    data="cfg:allowlist:clear",
+                    answer=AsyncMock(),
+                    edit_message_text=AsyncMock(),
+                )
+                upd = SimpleNamespace(
+                    effective_user=SimpleNamespace(id=42, username="owner"),
+                    effective_chat=SimpleNamespace(id=42),
+                    callback_query=q,
+                )
+                await bot.on_settings_callback(upd, SimpleNamespace())
+                self.assertEqual(bot.approval_bridge.get_session_allowlist(42), [])
 
             asyncio.run(_run())
         finally:
