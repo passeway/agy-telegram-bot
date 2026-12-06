@@ -1,6 +1,6 @@
 # Antigravity (`agy`) Telegram 双向控制机器人
 
-> **v1.0.0** · 把官方 Google Antigravity CLI（`agy`）的完整终端体验搬进个人 Telegram 对话框。
+> **v1.1.0** · 把官方 Google Antigravity CLI（`agy`）的完整终端体验搬进个人 Telegram 对话框。
 
 通过 Telegram 远程与本机官方 Antigravity CLI（`agy`）进行常驻多轮对话，支持一键切换模型与推理强度、实时查看上下文占用与账号剩余额度、`/compact` 保留记忆压缩、Markdown 代码块一键复制、以及终端命令 Telegram 按钮授权。
 
@@ -51,14 +51,14 @@ vim .env
 
 ### 4. 启用 Telegram 命令授权弹窗（可选，推荐）
 
-将 `hooks.json` 中的路径改为你的实际项目路径后，复制到 `~/.gemini/config/hooks.json`：
+将 `hooks.json` 中的路径改为你的实际项目路径后，复制到 `~/.gemini/config/hooks.json`（若本机已有该文件，将 `telegram-approval` 段落合并进去即可）：
 
 ```bash
 mkdir -p ~/.gemini/config
 cp hooks.json ~/.gemini/config/hooks.json
 ```
 
-> 仅在通过 `agy-telegram-bot` 运行且处于 `accept-edits` / `auto` 模式时生效，不影响你在终端直接使用 `agy`。
+> 说明：官方 `agy` 钩子需注册在全局 `~/.gemini/config/hooks.json` 才能在 `/cd` 切换任意目录时生效。钩子内置了环境变量门控——**仅在通过 `agy-telegram-bot` 启动且处于 `accept-edits` / `auto` 模式时**才会唤起 `approval_hook.py`；你在终端直用 `agy` 时会在 shell 层直接短路放行（不启动 Python 进程），完全不受影响。
 
 ### 5. 注册 systemd 开机自启服务（自动初始化钩子与记忆模板）
 
@@ -80,10 +80,11 @@ systemctl restart agy-telegram-bot
 
 | 命令 | 说明 |
 | :--- | :--- |
-| 直接发文字 / 图片 / 文件 | 与 `agy` 连续对话或分析上传的文件 |
+| 直接发文字 / 图片 / 文件 | 与 `agy` 连续对话，支持单文件或多图相册批量分析 |
 | `/status` | 打开会话仪表盘（支持一键跳转上下文、额度、模型、权限开关） |
 | `/context` | 查看当前会话上下文占用、缓存命中率与累计消耗（内置一键压缩按钮） |
 | `/compact [可选重点说明]` | 压缩当前会话上下文（生成检查点摘要，保留核心工作记忆并释放空间） |
+| `/memory [full]` | 纯本地只读查看当前长期记忆规则与按需技能库（支持展开全文） |
 | `/learn [可选说明]` | 透传官方 `/learn` 指令，将本次经验沉淀到长期记忆或按需技能库 |
 | `/plan` / `/goal` / `/grill-me` / `/boost` 等 | 未被 Bot 占用的官方斜杠指令自动透传给 `agy` 原生执行 |
 | `/usage` | 查看账号剩余额度、AI Credits 余额与重置时间 |

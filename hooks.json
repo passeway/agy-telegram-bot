@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/agy-telegram-bot/.venv/bin/python /path/to/agy-telegram-bot/approval_hook.py",
+            "command": "if [ -n \"$AGY_TG_APPROVAL_URL\" ]; then exec /path/to/agy-telegram-bot/.venv/bin/python /path/to/agy-telegram-bot/approval_hook.py; else printf '{\"decision\":\"allow\"}\\n'; fi",
             "timeout": 130
           }
         ]

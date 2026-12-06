@@ -32,6 +32,7 @@ chmod 750 "${APP_DIR}"
 chmod 600 "${ENV_FILE}"
 mkdir -p "${APP_DIR}/uploads"
 chmod 700 "${APP_DIR}/uploads"
+chmod -R go-w "${APP_DIR}/.venv" "${APP_DIR}/.git" "${APP_DIR}/__pycache__" 2>/dev/null || true
 
 HOOKS_DIR="${RUN_HOME}/.gemini/config"
 HOOKS_FILE="${HOOKS_DIR}/hooks.json"
@@ -47,7 +48,7 @@ if [[ ! -f "${HOOKS_FILE}" ]]; then
         "hooks": [
           {
             "type": "command",
-            "command": "${PYTHON_BIN} ${APP_DIR}/approval_hook.py",
+            "command": "if [ -n \"\$AGY_TG_APPROVAL_URL\" ]; then exec ${PYTHON_BIN} ${APP_DIR}/approval_hook.py; else printf '{\"decision\":\"allow\"}\\\\n'; fi",
             "timeout": 130
           }
         ]
@@ -58,6 +59,8 @@ if [[ ! -f "${HOOKS_FILE}" ]]; then
 EOF
   chown -R "${RUN_USER}:${RUN_USER}" "${RUN_HOME}/.gemini" 2>/dev/null || true
   echo "已自动配置 Telegram 命令授权钩子: ${HOOKS_FILE}"
+else
+  echo "检测到已存在 ${HOOKS_FILE}（跳过不覆盖）；如需启用或更新 Telegram 授权钩子，请参考 ${APP_DIR}/hooks.json 手动合并 telegram-approval 段。"
 fi
 
 # Non-destructive initialization of self-evolving memory & progressive skills

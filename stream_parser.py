@@ -55,7 +55,20 @@ class StreamState:
     is_error: bool = False
     saw_checkpoint: bool = False
     checkpoint_active: bool = False
+    saw_step_error: bool = False
     done: bool = False
+
+    @property
+    def has_turn_activity(self) -> bool:
+        """Return True if this turn already produced output, tool calls, checkpoints, or errors."""
+        return bool(
+            self.assistant_chunks
+            or self.final_result
+            or self.tool_history
+            or self.saw_checkpoint
+            or self.saw_step_error
+            or self.is_error
+        )
 
     def _capture_conversation_id(self, obj: dict[str, Any]) -> None:
         for key in ("conversation_id", "conversationId", "session_id", "sessionId"):
@@ -98,12 +111,14 @@ class StreamState:
                 if isinstance(text_delta, str) and text_delta:
                     self.assistant_chunks.append(text_delta)
                     self.active_tool = None
+                    self.saw_step_error = False
                     changed = True
                 elif isinstance(text_full, str) and text_full:
                     joined = "".join(self.assistant_chunks)
                     if text_full != joined:
                         self.assistant_chunks = [text_full]
                         self.active_tool = None
+                        self.saw_step_error = False
                         changed = True
                 return changed
 
@@ -126,7 +141,8 @@ class StreamState:
                     if self._record_tool(tool_label, active=is_active):
                         changed = True
 
-            if step_state == "ERROR":
+            if step_state in ("ERROR", "CANCELLED", "CANCELED"):
+                self.saw_step_error = True
                 err = step.get("error") or step.get("message")
                 if isinstance(err, str) and err.strip():
                     self.error_message = err.strip()
@@ -304,14 +320,14 @@ class StreamState:
         text = (self.final_result or "".join(self.assistant_chunks)).strip()
         if not verbose:
             if not text:
-                return "🗜️ 正在压缩会话上下文..." if self.checkpoint_active else ""
+                return "📦 正在压缩会话上下文..." if self.checkpoint_active else ""
             if len(text) > max_chars:
                 text = "…\n" + text[-max_chars:]
             return text
 
         lines: list[str] = []
         if self.checkpoint_active:
-            lines.append("🗜️ 正在压缩会话上下文...")
+            lines.append("📦 正在压缩会话上下文...")
         elif self.active_tool:
             lines.append(f"🔧 正在调用工具: {self.active_tool}")
         elif self.tool_history:

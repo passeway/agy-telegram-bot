@@ -2,6 +2,20 @@
 
 All notable changes to `agy-telegram-bot` are documented in this file.
 
+## [v1.1.0] - 2026-12-06
+
+### 新增功能
+- **本地记忆与技能面板（`/memory`）**：支持纯本地只读查看常驻记忆规则（`~/.agents/rules/*.md`、`GEMINI.md`、`AGENTS.md`）与按需技能库（`SKILL.md`），支持一键展开规则全文与刷新。
+- **多图相册与批量附件合并**：发送 Telegram 相册（Media Group）时自动等待全部附件落盘并合并为单次提问分析，文件命名附带 `message_id` 防同秒重名覆盖。
+- **钩子 Shell 层零开销短路**：`hooks.json` 与 `install-service.sh` 新增 `AGY_TG_APPROVAL_URL` 环境变量门控，终端直用 `agy` 时无需启动 Python 进程直接放行；配合 `should_enable_approval()` 仅在 `accept-edits` / `auto` 模式启用弹窗审批。
+
+### 安全与稳定性加固
+- **命令审批键收紧**：修复 `git -C ...`、`systemctl --no-pager ...` 等带前置参数的命令退化为裸二进制白名单键的问题；扩充版本化解释器（`python3.x`、`node*` 等）与命令包装器（`timeout`、`nohup`、`find` 等）逐次审批拦截，新增 `gh` 子命令粒度识别。
+- **暖会话崩溃防重入与空响应兜底诊断**：区分「空闲常驻连接断管」与「轮次执行中途崩溃 / OOM」，仅在零进展时静默重连重发；当 `agy` 因高危命令策略拦截或步骤异常直接返回空文本时，自动回读 `transcript.jsonl` 提取被拦截命令与报错详情替代 `(无输出)`。
+- **HTML 卡片转义预算与降级兜底**：按转义后字符长度二分截断 `<pre><code>` 内容，消除 `text[:4090]` 硬切破坏闭合标签的问题，并为全部状态卡片补充 `BadRequest` 纯文本自动降级。
+- **热重启 `.env` 配置刷新与参数校验**：`/restart`（`os.execv`）支持自动重载 `.env` 修改项；为 `/model` 增加模型标识格式校验；`on_media` 前置忙碌态拦截；`transcript.jsonl` 与记忆目录扫描移入 `asyncio.to_thread` 避免阻塞事件循环；收紧上传目录与运行子目录权限。
+- 自动化单元测试扩充至 **74 项**。
+
 ## [v1.0.0] - 2026-12-05
 
 首个稳定发行版，将官方 Google Antigravity CLI（`agy`）的日常高频交互完整搬进个人 Telegram 对话框。

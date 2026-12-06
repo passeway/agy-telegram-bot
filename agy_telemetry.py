@@ -60,6 +60,7 @@ MODEL_STATUS_WORDS = frozenset(
 SUBCOMMAND_BINARIES = frozenset(
     {
         "git",
+        "gh",
         "systemctl",
         "docker",
         "journalctl",
@@ -80,18 +81,41 @@ BROAD_EXEC_BINARIES = frozenset(
         "bash",
         "zsh",
         "dash",
+        "ksh",
+        "fish",
+        "csh",
+        "tcsh",
         "env",
         "sudo",
         "su",
         "eval",
         "exec",
+        "nohup",
+        "timeout",
+        "nice",
+        "ionice",
+        "setsid",
+        "watch",
         "python",
         "python3",
         "node",
+        "nodejs",
+        "deno",
+        "bun",
         "perl",
         "ruby",
+        "php",
+        "lua",
         "xargs",
+        "find",
+        "awk",
+        "gawk",
+        "mawk",
+        "sed",
     }
+)
+_VERSIONED_INTERPRETER_RE = re.compile(
+    r"^(?:python|pypy|perl|ruby|php|lua|node)[0-9.]*$"
 )
 
 
@@ -148,6 +172,7 @@ class ContextStats:
     compacted_after_last_call: bool = False
     pre_compact_context_tokens: int = 0
     last_checkpoint_tokens: int = 0
+    last_turn_error: str = ""
 
     @property
     def context_tokens(self) -> int:
@@ -170,9 +195,48 @@ class SessionSummary:
     user_turns: int = 0
 
 
+@dataclass
+class MemoryRuleEntry:
+    name: str
+    path: str
+    size_bytes: int
+    headings: list[str]
+    body: str
+
+
+@dataclass
+class SkillEntry:
+    name: str
+    description: str
+    path: str
+
+
+@dataclass
+class MemorySnapshot:
+    rules: list[MemoryRuleEntry]
+    skills: list[SkillEntry]
+
+
 def _h(text: Any) -> str:
     """Escape text for Telegram HTML parse mode."""
     return html.escape(str(text), quote=False)
+
+
+def _clip_for_html_pre(raw_text: str, max_escaped_len: int) -> str:
+    """Escape text for HTML <pre><code> while guaranteeing escaped length <= max_escaped_len."""
+    escaped = _h(raw_text)
+    if len(escaped) <= max_escaped_len:
+        return escaped
+    suffix = "\n…（内容较长已截断）"
+    target = max(40, max_escaped_len - len(suffix))
+    lo, hi = 0, min(len(raw_text), target)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(_h(raw_text[:mid])) <= target:
+            lo = mid
+        else:
+            hi = mid - 1
+    return _h(raw_text[:lo].rstrip()) + suffix
 
 
 def _format_quota_bar(fraction: float, width: int = 10) -> str:
@@ -338,7 +402,7 @@ def format_agy_usage_output(
         parts = ["▎<b>账号剩余额度</b>"]
         if credits_block:
             parts.append(credits_block)
-        parts.append(f"<pre><code>{_h(cleaned[:3200])}</code></pre>")
+        parts.append(f"<pre><code>{_clip_for_html_pre(cleaned, 3400)}</code></pre>")
         parts.append(f"<i>更新于 {local_now}</i>")
         return "\n\n".join(parts)
 
@@ -346,7 +410,7 @@ def format_agy_usage_output(
         parts = ["▎<b>账号剩余额度</b>"]
         if credits_block:
             parts.append(credits_block)
-        parts.append(f"<pre><code>{_h(cleaned[:3200])}</code></pre>")
+        parts.append(f"<pre><code>{_clip_for_html_pre(cleaned, 3400)}</code></pre>")
         parts.append(f"<i>更新于 {local_now}</i>")
         return "\n\n".join(parts)
 
@@ -403,7 +467,12 @@ def format_agy_usage_output(
                         block_lines.append(line)
                     else:
                         block_lines.append(f"· {_h(b_label)}  <i>未知</i>")
-            sections.append("<blockquote>" + "\n".join(block_lines) + "</blockquote>")
+            block_html = "<blockquote>" + "\n".join(block_lines) + "</blockquote>"
+            cur_len = sum(len(s) + 2 for s in sections)
+            if cur_len + len(block_html) > 3850:
+                sections.append("<i>…其余模型分组已省略</i>")
+                break
+            sections.append(block_html)
 
         sections.append(f"<i>更新于 {local_now}</i>")
         return "\n\n".join(sections)
@@ -413,14 +482,14 @@ def format_agy_usage_output(
         parts = ["▎<b>账号剩余额度</b>"]
         if credits_block:
             parts.append(credits_block)
-        parts.append(f"<pre><code>{_h(resp.strip()[:3200])}</code></pre>")
+        parts.append(f"<pre><code>{_clip_for_html_pre(resp.strip(), 3400)}</code></pre>")
         parts.append(f"<i>更新于 {local_now}</i>")
         return "\n\n".join(parts)
 
     parts = ["▎<b>账号剩余额度</b>"]
     if credits_block:
         parts.append(credits_block)
-    parts.append(f"<pre><code>{_h(cleaned[:3200])}</code></pre>")
+    parts.append(f"<pre><code>{_clip_for_html_pre(cleaned, 3400)}</code></pre>")
     parts.append(f"<i>更新于 {local_now}</i>")
     return "\n\n".join(parts)
 
@@ -711,10 +780,17 @@ def approval_command_key(command: str, bypass_sandbox: bool = False) -> str | No
     if not tokens:
         return None
     exe = Path(tokens[0]).name
-    if not exe or exe in BROAD_EXEC_BINARIES:
+    exe_low = exe.lower()
+    if (
+        not exe
+        or exe_low in BROAD_EXEC_BINARIES
+        or _VERSIONED_INTERPRETER_RE.fullmatch(exe_low)
+    ):
         return None
-    if exe in SUBCOMMAND_BINARIES and len(tokens) >= 2 and not tokens[1].startswith("-"):
-        return f"{exe} {tokens[1]}"
+    if exe_low in SUBCOMMAND_BINARIES:
+        if len(tokens) >= 2 and not tokens[1].startswith("-"):
+            return f"{exe_low} {tokens[1]}"
+        return None
     return exe
 
 
@@ -745,9 +821,21 @@ def read_context_stats(
                     continue
 
                 step_type = str(entry.get("type") or "").upper()
+                step_status = str(entry.get("status") or "").upper()
                 if step_type == "USER_INPUT":
                     stats.user_turns += 1
+                    stats.last_turn_error = ""
                     continue
+
+                if step_status in ("ERROR", "CANCELLED", "CANCELED"):
+                    err_val = entry.get("error") or entry.get("message")
+                    if isinstance(err_val, str) and err_val.strip():
+                        stats.last_turn_error = err_val.strip()
+                elif (
+                    step_status == "DONE"
+                    and step_type in ("PLANNER_RESPONSE", "AGENT_RESPONSE", "CHECKPOINT")
+                ):
+                    stats.last_turn_error = ""
 
                 inp = entry.get("input_tokens")
                 cache = entry.get("cache_read_tokens")
@@ -914,7 +1002,7 @@ def format_context_report(cfg: ChatConfig, stats: ContextStats | None) -> str:
         )
         recent_block = (
             "▸ <b>最近状态（已压缩检查点）</b>\n"
-            f"· 🗜️ {pre_str}摘要 <code>~{format_tokens(used)}</code>\n"
+            f"· 📦 {pre_str}摘要 <code>~{format_tokens(used)}</code>\n"
             "· <i>下一条消息发送后将自动校准精确占用</i>\n\n"
         )
     else:
@@ -1017,3 +1105,258 @@ def format_turn_footer(
     if not parts:
         return ""
     return f"\n\n---\n*📊 {' · '.join(parts)}*"
+
+
+def format_empty_turn_fallback(
+    stats: ContextStats | None, state: StreamState
+) -> str | None:
+    """Build a user-friendly explanation when agy aborts a turn without final response text."""
+    raw_err = ((stats.last_turn_error if stats else "") or (state.error_message or "")).strip()
+    if raw_err:
+        kept_lines = [
+            ln
+            for ln in raw_err.splitlines()
+            if not ln.strip().lower().startswith("do not attempt to circumvent")
+        ]
+        cleaned_err = "\n".join(kept_lines).strip() or raw_err
+        low_err = cleaned_err.lower()
+        if "permission check failed" in low_err or "denied permission to run command" in low_err:
+            cmd_match = re.search(
+                r"denied permission to run command:\s*\n([^\n]+)",
+                cleaned_err,
+                re.IGNORECASE,
+            )
+            blocked_cmd = cmd_match.group(1).strip() if cmd_match else ""
+            if not blocked_cmd:
+                q_match = re.search(r'unsandboxed\s+"([^"]+)"', cleaned_err, re.IGNORECASE)
+                if q_match:
+                    blocked_cmd = q_match.group(1).strip()
+            if blocked_cmd:
+                return (
+                    "⚠️ **本轮因命令权限策略拦截提前结束**\n\n"
+                    "> 官方 `agy` 在后台流模式下拦截了以下非沙箱命令并直接结束了本轮（此前已完成的步骤不受影响），如需执行请在服务器 SSH 终端运行：\n\n"
+                    f"```bash\n{blocked_cmd}\n```"
+                )
+            return (
+                "⚠️ **本轮因权限策略拦截提前结束**\n\n"
+                f"```text\n{cleaned_err[:800]}\n```"
+            )
+        return (
+            "⚠️ **本轮因步骤异常提前结束**\n\n"
+            f"```text\n{cleaned_err[:800]}\n```"
+        )
+
+    if state.saw_step_error:
+        return "⚠️ **本轮因步骤中断提前结束（未返回文本内容）**"
+    return None
+
+
+def _split_yaml_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    """Extract simple YAML frontmatter key/value fields and return (meta, body)."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}, text.strip()
+    end_idx = -1
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx < 0:
+        return {}, text.strip()
+
+    meta: dict[str, str] = {}
+    fm_lines = lines[1:end_idx]
+    i = 0
+    while i < len(fm_lines):
+        raw = fm_lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#") or ":" not in stripped:
+            i += 1
+            continue
+        key, val = stripped.split(":", 1)
+        key = key.strip().lower()
+        val = val.strip()
+        if val in (">", ">-", "|", "|-"):
+            folded: list[str] = []
+            i += 1
+            while i < len(fm_lines) and (fm_lines[i].startswith((" ", "\t")) or not fm_lines[i].strip()):
+                part = fm_lines[i].strip()
+                if part:
+                    folded.append(part)
+                i += 1
+            meta[key] = " ".join(folded)
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        meta[key] = val
+        i += 1
+
+    body = "\n".join(lines[end_idx + 1 :]).strip()
+    return meta, body
+
+
+def _format_bytes(size: int) -> str:
+    n = max(0, int(size))
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n} B"
+
+
+def read_memory_snapshot(
+    workdir: str | Path | None = None,
+    home_dir: Path | None = None,
+) -> MemorySnapshot:
+    """Read local rules (`~/.agents/rules/*.md`, `GEMINI.md`) and skills (`SKILL.md`) read-only."""
+    home = home_dir if home_dir is not None else Path.home()
+    roots: list[Path] = []
+    seen_roots: set[str] = set()
+
+    for candidate in (home, Path(workdir) if workdir else None):
+        if candidate is None:
+            continue
+        try:
+            resolved = str(candidate.resolve())
+        except OSError:
+            continue
+        if resolved not in seen_roots and candidate.is_dir():
+            seen_roots.add(resolved)
+            roots.append(candidate)
+
+    rules: list[MemoryRuleEntry] = []
+    seen_rule_paths: set[str] = set()
+    for root in roots:
+        rule_candidates: list[Path] = []
+        rules_dir = root / ".agents" / "rules"
+        if rules_dir.is_dir():
+            try:
+                rule_candidates.extend(sorted(rules_dir.glob("*.md")))
+            except OSError:
+                pass
+        for standalone in ("GEMINI.md", "AGENTS.md"):
+            p = root / standalone
+            if p.is_file():
+                rule_candidates.append(p)
+
+        for rpath in rule_candidates:
+            try:
+                real = str(rpath.resolve())
+            except OSError:
+                continue
+            if real in seen_rule_paths or not rpath.is_file():
+                continue
+            seen_rule_paths.add(real)
+            try:
+                raw_text = rpath.read_text(encoding="utf-8", errors="replace")
+                size_b = rpath.stat().st_size
+            except OSError:
+                continue
+            _, body = _split_yaml_frontmatter(raw_text)
+            headings = [
+                re.sub(r"^#{1,3}\s+", "", ln.strip())
+                for ln in body.splitlines()
+                if ln.strip().startswith("## ")
+            ]
+            rules.append(
+                MemoryRuleEntry(
+                    name=rpath.name,
+                    path=real,
+                    size_bytes=size_b,
+                    headings=headings,
+                    body=body,
+                )
+            )
+
+    skills: list[SkillEntry] = []
+    seen_skill_names: set[str] = set()
+    for root in roots:
+        skills_dir = root / ".agents" / "skills"
+        if not skills_dir.is_dir():
+            continue
+        try:
+            children = sorted(skills_dir.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            skill_file = child / "SKILL.md"
+            if not child.is_dir() or not skill_file.is_file():
+                continue
+            try:
+                raw_text = skill_file.read_text(encoding="utf-8", errors="replace")
+                real = str(skill_file.resolve())
+            except OSError:
+                continue
+            meta, _ = _split_yaml_frontmatter(raw_text)
+            s_name = meta.get("name") or child.name
+            if s_name in seen_skill_names:
+                continue
+            seen_skill_names.add(s_name)
+            desc = meta.get("description") or "(无说明)"
+            if len(desc) > 96:
+                desc = desc[:95] + "…"
+            skills.append(SkillEntry(name=s_name, description=desc, path=real))
+
+    return MemorySnapshot(rules=rules, skills=skills)
+
+
+def format_memory_report(snapshot: MemorySnapshot, view: str = "summary") -> str:
+    """Format local long-term memory & skills card as structured Telegram HTML (zero quota)."""
+    total_bytes = sum(r.size_bytes for r in snapshot.rules)
+
+    if not snapshot.rules and not snapshot.skills:
+        return (
+            "▎<b>长期记忆与技能库</b>\n\n"
+            "<blockquote><i>暂未检测到本地记忆规则或按需技能</i></blockquote>\n\n"
+            "<i>可发送 <code>/learn</code> 沉淀经验，或运行 install-service.sh 初始化模板</i>"
+        )
+
+    if view == "full":
+        lines = ["▎<b>长期记忆全文</b>", ""]
+        if not snapshot.rules:
+            lines.append("<blockquote><i>暂无常驻记忆规则文件</i></blockquote>")
+        else:
+            html_budget = 3800
+            used_html_chars = sum(len(ln) + 1 for ln in lines)
+            for idx, rule in enumerate(snapshot.rules):
+                header_line = (
+                    f"▸ <b>{_h(rule.name)}</b> <i>({_format_bytes(rule.size_bytes)})</i>"
+                )
+                rem = html_budget - used_html_chars - len(header_line) - 32
+                if rem < 120:
+                    rem_count = len(snapshot.rules) - idx
+                    lines.append(f"<i>…其余 {rem_count} 份规则已省略</i>")
+                    break
+                body = rule.body.strip() or "(空)"
+                escaped_body = _clip_for_html_pre(body, rem)
+                code_block = f"<pre><code>{escaped_body}</code></pre>"
+                lines.append(header_line)
+                lines.append(code_block)
+                used_html_chars += len(header_line) + len(code_block) + 2
+        lines.append("\n<i>纯本地只读查看</i>")
+        return "\n".join(lines)
+
+    lines = [
+        "▎<b>长期记忆与技能库</b>",
+        "",
+        (
+            f"<blockquote>📚 常驻规则  <b>{len(snapshot.rules)}</b> 份"
+            f"（{_format_bytes(total_bytes)}）\n"
+            f"🧩 按需技能  <b>{len(snapshot.skills)}</b> 个</blockquote>"
+        ),
+    ]
+
+    if snapshot.rules:
+        lines.append("\n▸ <b>常驻记忆规则</b>")
+        for rule in snapshot.rules:
+            lines.append(
+                f"· <code>{_h(rule.name)}</code> <i>({_format_bytes(rule.size_bytes)})</i>"
+            )
+            for h in rule.headings[:8]:
+                lines.append(f"  - {_h(h)}")
+
+    if snapshot.skills:
+        lines.append("\n▸ <b>按需技能库（Progressive Skills）</b>")
+        for skill in snapshot.skills[:12]:
+            lines.append(f"· <code>{_h(skill.name)}</code>\n  <i>{_h(skill.description)}</i>")
+
+    lines.append("\n<i>发送 /learn 可沉淀新经验 · 点击下方按钮可展开规则全文</i>")
+    return "\n".join(lines)

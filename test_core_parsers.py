@@ -136,6 +136,15 @@ class TestStreamState:
         changed = s.feed_line("{}")
         assert changed is False
 
+    def test_has_turn_activity_transitions(self):
+        s = StreamState()
+        assert s.has_turn_activity is False
+        s.feed_line('{"event":"init","init":{"conversation_id":"conv-1"}}')
+        s.feed_line('{"event":"step_update","step_update":{"step_type":"user_input","state":"DONE"}}')
+        assert s.has_turn_activity is False
+        s.feed_line('{"event":"step_update","step_update":{"step_type":"run_command","state":"ACTIVE"}}')
+        assert s.has_turn_activity is True
+
 # =============================================================================
 # approval_command_key tests (agy_telemetry.py)
 # =============================================================================
@@ -184,6 +193,22 @@ class TestApprovalCommandKey:
     def test_unknown_binary_allowed(self):
         key = approval_command_key("mycustomtool arg1")
         assert key == "mycustomtool"
+
+    def test_subcommand_leading_flag_never_collapses_to_bare_exe(self):
+        assert approval_command_key("git -C /repo status") is None
+        assert approval_command_key("git -C /repo reset --hard") is None
+        assert approval_command_key("systemctl --no-pager stop nginx") is None
+        assert approval_command_key("docker --context prod rm -f app") is None
+        assert approval_command_key("git") is None
+        assert approval_command_key("gh pr list") == "gh pr"
+        assert approval_command_key("gh -R owner/repo repo delete") is None
+
+    def test_versioned_interpreters_and_wrappers_return_none(self):
+        assert approval_command_key("python3.12 script.py") is None
+        assert approval_command_key("node20 app.js") is None
+        assert approval_command_key("timeout 5 rm -rf /tmp/x") is None
+        assert approval_command_key("nohup ./worker.sh") is None
+        assert approval_command_key("find /tmp -exec rm {} +") is None
 
 # =============================================================================
 # group_models_by_family tests (agy_telemetry.py)

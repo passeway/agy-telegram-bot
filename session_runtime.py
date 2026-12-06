@@ -22,6 +22,7 @@ logger = logging.getLogger("agy-telegram-bot")
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # Telegram Bot API download limit (20 MiB)
 CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$")
+MODEL_SPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _UNSAFE_FILENAME_RE = re.compile(r"[\x00-\x1f\x7f/\\:*?\"<>|\r\n]+")
 _SLASH_CMD_RE = re.compile(r"^/([A-Za-z0-9_-]+)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$", re.DOTALL)
 _BLOCKED_PASSTHROUGH_HINTS: dict[str, str] = {
@@ -61,6 +62,14 @@ def is_valid_conversation_id(value: str) -> bool:
     return bool(CONVERSATION_ID_RE.fullmatch(cid))
 
 
+def is_valid_model_spec(value: str) -> bool:
+    """Validate a user-supplied model slug/identifier to prevent CLI flag injection."""
+    spec = (value or "").strip()
+    if not spec or ".." in spec:
+        return False
+    return bool(MODEL_SPEC_RE.fullmatch(spec))
+
+
 def sanitize_upload_filename(raw_name: str | None, fallback: str = "file") -> str:
     """Sanitize a Telegram upload filename for safe local storage and prompt interpolation."""
     base = Path(raw_name or "").name.strip()
@@ -76,8 +85,8 @@ def sanitize_upload_filename(raw_name: str | None, fallback: str = "file") -> st
     return cleaned
 
 
-def load_dotenv(env_path: Path) -> None:
-    """Load key=value pairs from .env without overriding existing environment variables."""
+def load_dotenv(env_path: Path, override: bool = False) -> None:
+    """Load key=value pairs from .env (optionally overriding existing env vars on hot restart)."""
     if not env_path.is_file():
         return
     for raw_line in env_path.read_text(encoding="utf-8").splitlines():
@@ -89,7 +98,7 @@ def load_dotenv(env_path: Path) -> None:
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
-        if key and key not in os.environ:
+        if key and (override or key not in os.environ):
             os.environ[key] = value
 
 
