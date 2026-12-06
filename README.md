@@ -49,16 +49,15 @@ vim .env
 - `AGY_MODELS`：自定义 `/model` 按钮列表（留空则自动执行 `agy models` 获取）
 - `TELEGRAM_PROXY`：访问 Telegram API 的 HTTP/SOCKS5 代理地址
 
-### 4. 启用 Telegram 命令授权弹窗（可选，推荐）
+### 4. 启用 Telegram 命令与安全受控文件授权弹窗（可选，推荐）
 
-将 `hooks.json` 中的路径改为你的实际项目路径后，复制到 `~/.gemini/config/hooks.json`（若本机已有该文件，将 `telegram-approval` 段落合并进去即可）：
+直接运行内置安装参数，自动生成当前项目的真实路径并无损合并写入 `~/.gemini/config/hooks.json`（保留你已有的其他自定义钩子）：
 
 ```bash
-mkdir -p ~/.gemini/config
-cp hooks.json ~/.gemini/config/hooks.json
+.venv/bin/python approval_hook.py --install ~/.gemini/config/hooks.json
 ```
 
-> 说明：官方 `agy` 钩子需注册在全局 `~/.gemini/config/hooks.json` 才能在 `/cd` 切换任意目录时生效。钩子内置了环境变量门控——**仅在通过 `agy-telegram-bot` 启动且处于 `accept-edits` / `auto` 模式时**才会唤起 `approval_hook.py`；你在终端直用 `agy` 时会在 shell 层直接短路放行（不启动 Python 进程），完全不受影响。
+> 说明：官方 `agy` 钩子注册在 `~/.gemini/config/hooks.json` 以在 `/cd` 切换任意目录时生效。钩子内置环境变量门控——在 Telegram 会话中处于 `accept-edits` / `auto` 模式时自动接管命令执行与受控配置修改审批（普通业务文件修改免弹窗放行）；在 SSH 终端直用 `agy` 时会在 shell 层直接返回 `{"decision":"ask"}` 保留终端原生确认与缓存体验。
 
 ### 5. 注册 systemd 开机自启服务（自动初始化钩子与记忆模板）
 

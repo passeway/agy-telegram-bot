@@ -72,6 +72,7 @@ from agy_telemetry import (
     read_memory_snapshot,
 )
 from approval_bridge import ApprovalBridge
+from approval_hook import inspect_hook_health
 from session_runtime import (
     MAX_UPLOAD_BYTES,
     BotStateStore,
@@ -98,6 +99,17 @@ APPROVAL_TIMEOUT = 120.0
 MEDIA_GROUP_DEBOUNCE_SECS = 0.5
 MAX_QUEUED_PROMPTS = 3
 _UNSET = object()
+_BOT_PRIVATE_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "TELEGRAM_BOT_TOKEN",
+        "ALLOWED_USER_IDS",
+        "TELEGRAM_PROXY",
+        "ALLOW_UNSAFE_MODE",
+        "AGY_SKIP_PERMISSIONS",
+        "AGY_TG_HOT_RESTART",
+        "AGY_TG_PREV_ALLOW_UNSAFE",
+    }
+)
 
 
 @dataclass
@@ -152,6 +164,7 @@ logger = logging.getLogger("agy-telegram-bot")
 class AgyTelegramBot:
     def __init__(self) -> None:
         hot_restart = os.environ.pop("AGY_TG_HOT_RESTART", "") == "1"
+        prev_allow_unsafe = os.environ.pop("AGY_TG_PREV_ALLOW_UNSAFE", None)
         load_dotenv(BASE_DIR / ".env", override=hot_restart)
 
         self.token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -200,10 +213,16 @@ class AgyTelegramBot:
         env_skip_perms = parse_bool(
             os.environ.get("AGY_SKIP_PERMISSIONS"), default=False
         )
-        self.allow_unsafe_mode: bool = (
+        raw_allow_unsafe = (
             parse_bool(os.environ.get("ALLOW_UNSAFE_MODE"), default=False)
             or env_skip_perms
         )
+        if hot_restart and prev_allow_unsafe == "0" and raw_allow_unsafe:
+            logger.warning(
+                "Blocked ALLOW_UNSAFE_MODE escalation across hot /restart; requires SSH systemctl restart."
+            )
+            raw_allow_unsafe = False
+        self.allow_unsafe_mode: bool = raw_allow_unsafe
         defaults = ChatConfig(
             conversation_id=None,
             workdir=default_workdir,
@@ -294,10 +313,22 @@ class AgyTelegramBot:
         """Enable Telegram PreToolUse approval only for accept-edits/auto modes."""
         return not cfg.skip_permissions and cfg.mode in ("accept-edits", "auto")
 
+    @staticmethod
+    def _build_child_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+        """Return a sanitized environment for agy child processes without Bot tokens/secrets."""
+        src = base_env if base_env is not None else dict(os.environ)
+        return {
+            k: v
+            for k, v in src.items()
+            if k not in _BOT_PRIVATE_ENV_KEYS and not k.startswith("AGY_TG_")
+        }
+
     async def _start_session(self, chat_id: int, cfg: ChatConfig) -> PersistentSession:
         workdir = cfg.workdir if Path(cfg.workdir).is_dir() else str(Path.home())
         cmd = self.build_agy_cmd(cfg)
-        env = os.environ.copy()
+        env = self._build_child_env()
+        if cfg.skip_permissions:
+            env["AGY_TG_SKIP_PERMS"] = "1"
         self.approval_bridge.inject_env(
             env,
             chat_id=chat_id,
@@ -1170,6 +1201,11 @@ class AgyTelegramBot:
         conv_display = f"<code>{conv_short}</code>" if cfg.conversation_id else conv_short
         sandbox_badge = "开启" if cfg.sandbox else "关闭"
         verbose_badge = "开启" if cfg.verbose else "关闭"
+        hook_warn_line = ""
+        if self.should_enable_approval(cfg):
+            hook_ok, hook_detail = inspect_hook_health()
+            if not hook_ok:
+                hook_warn_line = f"\n· ⚠️ 钩子 <i>{_h(hook_detail)}</i>"
 
         text = (
             "▎<b>Antigravity 会话面板</b>\n\n"
@@ -1179,7 +1215,7 @@ class AgyTelegramBot:
             f"{ctx_section}\n\n"
             "▸ <b>运行配置</b>\n"
             f"· 权限 <code>{_h(mode_desc)}</code>  ·  沙箱 <code>{sandbox_badge}</code>  ·  进度 <code>{verbose_badge}</code>\n"
-            f"· 会话 {conv_display}"
+            f"· 会话 {conv_display}{hook_warn_line}"
         )
         markup = InlineKeyboardMarkup(
             [
@@ -1400,6 +1436,7 @@ class AgyTelegramBot:
                     self.agy_bin,
                     subcmd,
                     *extra_args,
+                    env=self._build_child_env(),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     start_new_session=True,
@@ -2790,6 +2827,9 @@ class AgyTelegramBot:
         self.approval_bridge.bind_bot(app.bot)
         await asyncio.to_thread(self._cleanup_old_uploads)
         await self.approval_bridge.start()
+        hook_ok, hook_detail = await asyncio.to_thread(inspect_hook_health)
+        if not hook_ok:
+            logger.warning("Approval hook health check warning: %s", hook_detail)
 
         scopes = (
             BotCommandScopeDefault(),
@@ -2944,6 +2984,9 @@ class AgyTelegramBot:
         if self._restart_requested:
             logger.info("Re-executing bot process via os.execv...")
             os.environ["AGY_TG_HOT_RESTART"] = "1"
+            os.environ["AGY_TG_PREV_ALLOW_UNSAFE"] = (
+                "1" if self.allow_unsafe_mode else "0"
+            )
             sys.stdout.flush()
             sys.stderr.flush()
             os.execv(

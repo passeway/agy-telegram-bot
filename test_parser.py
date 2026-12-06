@@ -724,7 +724,19 @@ class TestBotHelpers(unittest.TestCase):
             timeout=5,
         )
         self.assertEqual(proc.returncode, 0)
-        self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "allow"})
+        self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "ask"})
+
+        skip_env = dict(clean_env, AGY_TG_SKIP_PERMS="1")
+        proc_skip = subprocess.run(
+            [sys.executable, str(hook_path)],
+            input="{}",
+            capture_output=True,
+            text=True,
+            env=skip_env,
+            timeout=5,
+        )
+        self.assertEqual(proc_skip.returncode, 0)
+        self.assertEqual(json.loads(proc_skip.stdout.strip()), {"decision": "allow"})
 
     def test_hooks_json_shell_fast_passthrough_and_mode_gate(self) -> None:
         import subprocess
@@ -752,7 +764,7 @@ class TestBotHelpers(unittest.TestCase):
             timeout=5,
         )
         self.assertEqual(proc.returncode, 0)
-        self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "allow"})
+        self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "ask"})
 
         # Mode gate: only accept-edits / auto without skip_permissions enable approval.
         self.assertTrue(
@@ -894,7 +906,7 @@ class TestBotHelpers(unittest.TestCase):
                 )
                 await bridge.handle_callback(upd, lambda u: u.effective_user.id == 42)
                 res1 = await post_task
-                self.assertEqual(res1["decision"], "auto_approve")
+                self.assertEqual(res1["decision"], "allow")
                 query.answer.assert_awaited()
 
                 # 3. Second call for same command key auto-approves without prompting again
@@ -908,7 +920,7 @@ class TestBotHelpers(unittest.TestCase):
                     "/root",
                     "conv-1",
                 )
-                self.assertEqual(res2["decision"], "auto_approve")
+                self.assertEqual(res2["decision"], "allow")
                 self.assertEqual(len(sent_prompts), 1)
 
                 # 4. Interactive "deny" button
@@ -1853,6 +1865,123 @@ class TestBotHelpers(unittest.TestCase):
                 os.environ.pop("AGY_SKIP_PERMISSIONS", None)
             else:
                 os.environ["AGY_SKIP_PERMISSIONS"] = old_skip_perms
+
+    def test_child_env_strips_secrets_and_blocks_hot_restart_escalation(self) -> None:
+        sample_env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/root",
+            "TELEGRAM_BOT_TOKEN": "999999:SUPER_SECRET_TOKEN",
+            "ALLOWED_USER_IDS": "42",
+            "TELEGRAM_PROXY": "socks5://127.0.0.1:1080",
+            "ALLOW_UNSAFE_MODE": "true",
+            "AGY_SKIP_PERMISSIONS": "true",
+            "AGY_TG_HOT_RESTART": "1",
+        }
+        cleaned = AgyTelegramBot._build_child_env(sample_env)
+        self.assertEqual(cleaned["PATH"], "/usr/bin:/bin")
+        self.assertEqual(cleaned["HOME"], "/root")
+        self.assertNotIn("TELEGRAM_BOT_TOKEN", cleaned)
+        self.assertNotIn("ALLOWED_USER_IDS", cleaned)
+        self.assertNotIn("TELEGRAM_PROXY", cleaned)
+        self.assertNotIn("ALLOW_UNSAFE_MODE", cleaned)
+        self.assertNotIn("AGY_SKIP_PERMISSIONS", cleaned)
+        self.assertNotIn("AGY_TG_HOT_RESTART", cleaned)
+
+        old_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        old_users = os.environ.get("ALLOWED_USER_IDS")
+        old_allow_unsafe = os.environ.get("ALLOW_UNSAFE_MODE")
+        old_skip_perms = os.environ.get("AGY_SKIP_PERMISSIONS")
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TESTTOKEN"
+            os.environ["ALLOWED_USER_IDS"] = "42"
+            os.environ["ALLOW_UNSAFE_MODE"] = "true"
+            os.environ["AGY_SKIP_PERMISSIONS"] = "false"
+            os.environ["AGY_TG_HOT_RESTART"] = "1"
+            os.environ["AGY_TG_PREV_ALLOW_UNSAFE"] = "0"
+
+            bot = AgyTelegramBot()
+            self.assertFalse(bot.allow_unsafe_mode)
+        finally:
+            os.environ.pop("AGY_TG_HOT_RESTART", None)
+            os.environ.pop("AGY_TG_PREV_ALLOW_UNSAFE", None)
+            if old_token is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = old_token
+            if old_users is None:
+                os.environ.pop("ALLOWED_USER_IDS", None)
+            else:
+                os.environ["ALLOWED_USER_IDS"] = old_users
+            if old_allow_unsafe is None:
+                os.environ.pop("ALLOW_UNSAFE_MODE", None)
+            else:
+                os.environ["ALLOW_UNSAFE_MODE"] = old_allow_unsafe
+            if old_skip_perms is None:
+                os.environ.pop("AGY_SKIP_PERMISSIONS", None)
+            else:
+                os.environ["AGY_SKIP_PERMISSIONS"] = old_skip_perms
+
+    def test_protected_file_edit_gating_and_hooks_json_auto_merge(self) -> None:
+        from approval_hook import (
+            inspect_hook_health,
+            is_protected_file_target,
+            merge_hooks_json,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "bot_app"
+            app_dir.mkdir(parents=True)
+
+            # Normal files pass without popup
+            self.assertFalse(
+                is_protected_file_target({"Path": str(app_dir / "README.md")}, tmp, app_dir=app_dir)
+            )
+            self.assertFalse(
+                is_protected_file_target({"Path": str(app_dir / ".env.example")}, tmp, app_dir=app_dir)
+            )
+            self.assertFalse(
+                is_protected_file_target({"Path": str(Path(tmp) / "src" / "main.py")}, tmp, app_dir=app_dir)
+            )
+
+            # Security-critical files require approval
+            for protected in (
+                app_dir / ".env",
+                app_dir / ".env.local",
+                app_dir / "bot.py",
+                app_dir / "approval_hook.py",
+                app_dir / "approval_bridge.py",
+                app_dir / "session_runtime.py",
+                app_dir / "install-service.sh",
+                Path(tmp) / "hooks.json",
+                Path(tmp) / "agy-telegram-bot.service",
+            ):
+                self.assertTrue(
+                    is_protected_file_target({"Path": str(protected)}, tmp, app_dir=app_dir),
+                    msg=f"Expected {protected} to be protected",
+                )
+
+            # Non-destructive merge into existing hooks.json + health check
+            hooks_file = Path(tmp) / "hooks.json"
+            ok_missing, _ = inspect_hook_health(hooks_file)
+            self.assertFalse(ok_missing)
+
+            hooks_file.write_text(
+                json.dumps({"custom-linter": {"enabled": True, "PostToolUse": []}}),
+                encoding="utf-8",
+            )
+            ok_no_tg, _ = inspect_hook_health(hooks_file)
+            self.assertFalse(ok_no_tg)
+
+            merge_hooks_json(
+                hooks_file,
+                python_bin=Path("/usr/bin/python3"),
+                hook_script=app_dir / "approval_hook.py",
+            )
+            merged = json.loads(hooks_file.read_text(encoding="utf-8"))
+            self.assertIn("custom-linter", merged)
+            self.assertIn("telegram-approval", merged)
+            ok_merged, detail = inspect_hook_health(hooks_file)
+            self.assertTrue(ok_merged, msg=detail)
 
 
 if __name__ == "__main__":

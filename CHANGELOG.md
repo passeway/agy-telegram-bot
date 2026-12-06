@@ -13,10 +13,13 @@ All notable changes to `agy-telegram-bot` are documented in this file.
 - **会话已放行命令管理与遥测缓存**：`/mode` 权限卡片新增展示本会话已放行命令列表及「🧹 清空已放行命令」按钮；`transcript.jsonl` 统计与历史会话扫描新增 `(mtime_ns, size)` 内存缓存，卡片切换实现零重复磁盘解析。
 
 ### 安全与工程规范加固
+- **子进程敏感环境变量剥离**：`_build_child_env()` 在拉起常驻会话与短命令前统一剥离 `TELEGRAM_BOT_TOKEN`、`ALLOWED_USER_IDS`、`TELEGRAM_PROXY`、`ALLOW_UNSAFE_MODE` 等机器人私有变量，防止子进程泄露凭据。
+- **核心受控文件写保护与热重启防提权**：`PreToolUse` 钩子扩展覆盖 `write_file|edit_file`，普通项目文件保持免弹窗自动放行，但对 `.env`、`hooks.json`、`.service` 及机器人核心运行时文件的修改强制弹出 Telegram 单次按钮审批；同时禁止通过 `/restart` 热重启将 `ALLOW_UNSAFE_MODE` 提权为 `true`。
+- **官方钩子返回值对齐与无损合并自检**：对齐官方 `hooks.md` 契约，Telegram 授权通过返回标准 `"allow"`，非 Telegram 终端直用 `agy` 时默认返回 `"ask"` 保留终端原生确认；新增 `approval_hook.py --install` 无损合并已有 `hooks.json`，并在启动日志与 `/status` 面板增加钩子健康状态自检。
 - **「本会话允许」严格只读白名单制**：`approval_command_key()` 由黑名单模式升级为显式只读/诊断命令白名单（`SAFE_SESSION_BINARIES` + `SAFE_SESSION_SUBCOMMANDS`），`rm`、`dd`、`chmod`、`kill`、`curl`、`ssh` 及相对路径脚本一律仅允许单次授权。
 - **服务端 `unsafe` 模式硬锁**：新增 `ALLOW_UNSAFE_MODE=false` 默认锁定策略，禁止在 Telegram 内直接开启 `unsafe` 免确认模式（需在服务器 `.env` 显式解锁），并补充 Telegram 2FA 安全指引。
 - **依赖版本锁定与 GitHub Actions CI**：`requirements.txt` 限定 `python-telegram-bot[socks]>=21.0,<23.0`，将 `pytest` 拆分至 `requirements-dev.txt`，并新增 `.github/workflows/ci.yml` 自动执行脚本校验、字节码编译与全量单测。
-- 自动化单元测试扩充至 **79 项**。
+- 自动化单元测试扩充至 **81 项**。
 
 ## [v1.1.0] - 2026-12-06
 

@@ -239,19 +239,35 @@ class ApprovalBridge:
         tool_args: dict[str, Any],
         cwd: str,
     ) -> dict[str, str]:
-        command = str(
-            tool_args.get("CommandLine")
-            or tool_args.get("command")
-            or tool_args.get("commandLine")
-            or tool_args.get("cmd")
-            or ""
-        ).strip()
-        summary = str(tool_args.get("toolSummary") or "").strip()
-        bypass_sandbox = bool(
-            tool_args.get("BypassSandbox") or tool_args.get("bypassSandbox")
-        )
-        display_cmd = command or json.dumps(tool_args, ensure_ascii=False)[:400]
-        allow_key = approval_command_key(command, bypass_sandbox=bypass_sandbox)
+        is_file_edit = tool_name in ("write_file", "edit_file")
+        if is_file_edit:
+            target_path = str(
+                tool_args.get("Path")
+                or tool_args.get("path")
+                or tool_args.get("TargetFile")
+                or ""
+            ).strip()
+            command = ""
+            summary = f"{tool_name} 修改受控安全文件"
+            bypass_sandbox = False
+            display_cmd = f"[{tool_name}] {target_path or json.dumps(tool_args, ensure_ascii=False)[:300]}"
+            allow_key = None
+            card_title = "▎<b>请求授权修改受控文件</b>"
+        else:
+            command = str(
+                tool_args.get("CommandLine")
+                or tool_args.get("command")
+                or tool_args.get("commandLine")
+                or tool_args.get("cmd")
+                or ""
+            ).strip()
+            summary = str(tool_args.get("toolSummary") or "").strip()
+            bypass_sandbox = bool(
+                tool_args.get("BypassSandbox") or tool_args.get("bypassSandbox")
+            )
+            display_cmd = command or json.dumps(tool_args, ensure_ascii=False)[:400]
+            allow_key = approval_command_key(command, bypass_sandbox=bypass_sandbox)
+            card_title = "▎<b>请求授权执行命令</b>"
 
         if allow_key and allow_key in self.session_allowed_cmds.get(chat_id, set()):
             logger.info(
@@ -260,7 +276,7 @@ class ApprovalBridge:
                 chat_id,
             )
             return {
-                "decision": "auto_approve",
+                "decision": "allow",
                 "reason": f"Session-allowed command ({allow_key}) in Telegram.",
             }
 
@@ -294,7 +310,7 @@ class ApprovalBridge:
         if bypass_sandbox:
             meta_lines.append("⚠️ <b>请求在沙箱外运行 (BypassSandbox)</b>")
 
-        lines = ["▎<b>请求授权执行命令</b>"]
+        lines = [card_title]
         if meta_lines:
             lines.append("\n<blockquote>" + "\n".join(meta_lines) + "</blockquote>")
         lines.append(f"\n<pre><code>{_h(display_cmd[:1500])}</code></pre>")
@@ -392,7 +408,7 @@ class ApprovalBridge:
                 pending.chat_id,
             )
             decision = {
-                "decision": "auto_approve",
+                "decision": "allow",
                 "reason": "Approved once by user in Telegram.",
             }
             toast = "已授权本次执行"
@@ -406,7 +422,7 @@ class ApprovalBridge:
                 header = "✅ 已授权本次执行"
                 toast = "已授权本次执行"
             decision = {
-                "decision": "auto_approve",
+                "decision": "allow",
                 "reason": f"Approved for session ({pending.allow_key or 'once'}) by user in Telegram.",
             }
         else:

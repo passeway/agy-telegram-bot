@@ -36,32 +36,9 @@ chmod -R go-w "${APP_DIR}/.venv" "${APP_DIR}/.git" "${APP_DIR}/__pycache__" 2>/d
 
 HOOKS_DIR="${RUN_HOME}/.gemini/config"
 HOOKS_FILE="${HOOKS_DIR}/hooks.json"
-if [[ ! -f "${HOOKS_FILE}" ]]; then
-  mkdir -p "${HOOKS_DIR}"
-  cat > "${HOOKS_FILE}" <<EOF
-{
-  "telegram-approval": {
-    "enabled": true,
-    "PreToolUse": [
-      {
-        "matcher": "run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "if [ -n \"\$AGY_TG_APPROVAL_URL\" ]; then exec ${PYTHON_BIN} ${APP_DIR}/approval_hook.py; else printf '{\"decision\":\"allow\"}\\\\n'; fi",
-            "timeout": 130
-          }
-        ]
-      }
-    ]
-  }
-}
-EOF
-  chown -R "${RUN_USER}:${RUN_USER}" "${RUN_HOME}/.gemini" 2>/dev/null || true
-  echo "已自动配置 Telegram 命令授权钩子: ${HOOKS_FILE}"
-else
-  echo "检测到已存在 ${HOOKS_FILE}（跳过不覆盖）；如需启用或更新 Telegram 授权钩子，请参考 ${APP_DIR}/hooks.json 手动合并 telegram-approval 段。"
-fi
+mkdir -p "${HOOKS_DIR}"
+"${PYTHON_BIN}" "${APP_DIR}/approval_hook.py" --install "${HOOKS_FILE}"
+chown -R "${RUN_USER}:${RUN_USER}" "${RUN_HOME}/.gemini" 2>/dev/null || true
 
 # Non-destructive initialization of self-evolving memory & progressive skills
 TEMPLATE_DIR="${APP_DIR}/templates"

@@ -3,11 +3,11 @@
     "enabled": true,
     "PreToolUse": [
       {
-        "matcher": "run_command",
+        "matcher": "run_command|write_file|edit_file",
         "hooks": [
           {
             "type": "command",
-            "command": "if [ -n \"$AGY_TG_APPROVAL_URL\" ]; then exec /path/to/agy-telegram-bot/.venv/bin/python /path/to/agy-telegram-bot/approval_hook.py; else printf '{\"decision\":\"allow\"}\\n'; fi",
+            "command": "if [ -n \"$AGY_TG_APPROVAL_URL\" ]; then exec /path/to/agy-telegram-bot/.venv/bin/python /path/to/agy-telegram-bot/approval_hook.py; elif [ \"$AGY_TG_SKIP_PERMS\" = \"1\" ]; then printf '{\"decision\":\"allow\"}\\n'; else printf '{\"decision\":\"ask\"}\\n'; fi",
             "timeout": 130
           }
         ]

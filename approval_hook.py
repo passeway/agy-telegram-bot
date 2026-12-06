@@ -1,4 +1,4 @@
-"""Antigravity CLI PreToolUse hook that delegates command approval to agy-telegram-bot."""
+"""Antigravity CLI PreToolUse hook that delegates command & protected-file approval to agy-telegram-bot."""
 
 from __future__ import annotations
 
@@ -7,14 +7,151 @@ import os
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
-VALID_DECISIONS = frozenset({"auto_approve", "allow", "deny", "ask", "force_ask"})
+# Official PreToolUse decisions per Antigravity hooks.md contract
+VALID_DECISIONS = frozenset({"allow", "deny", "ask", "force_ask"})
+HOOK_SCRIPT_PATH = Path(__file__).resolve()
+BOT_APP_DIR = HOOK_SCRIPT_PATH.parent
+PROTECTED_BOT_FILENAMES = frozenset(
+    {
+        "bot.py",
+        "approval_hook.py",
+        "approval_bridge.py",
+        "session_runtime.py",
+        "install-service.sh",
+    }
+)
 
 
 def emit(payload: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+def is_protected_file_target(
+    tool_args: dict[str, Any], cwd: str, app_dir: Path | None = None
+) -> bool:
+    """Return True if a write_file/edit_file call targets a security-critical config or bot runtime file."""
+    raw_path = str(
+        tool_args.get("Path")
+        or tool_args.get("path")
+        or tool_args.get("TargetFile")
+        or ""
+    ).strip()
+    if not raw_path:
+        return False
+
+    base_cwd = Path(cwd) if cwd else Path.cwd()
+    candidate = Path(raw_path).expanduser()
+    if not candidate.is_absolute():
+        candidate = base_cwd / candidate
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return True
+
+    fname = resolved.name
+    if fname == ".env" or (fname.startswith(".env.") and fname != ".env.example"):
+        return True
+    if fname == "hooks.json" or fname.endswith(".service"):
+        return True
+
+    gemini_dir = (Path.home() / ".gemini").resolve()
+    if resolved == gemini_dir or gemini_dir in resolved.parents:
+        return True
+
+    protected_dir = (app_dir if app_dir is not None else BOT_APP_DIR).resolve()
+    if resolved.parent == protected_dir and fname in PROTECTED_BOT_FILENAMES:
+        return True
+
+    return False
+
+
+def build_hook_entry(python_bin: str | Path, hook_script: str | Path) -> dict[str, Any]:
+    """Build the `telegram-approval` hook block for `~/.gemini/config/hooks.json`."""
+    cmd = (
+        f'if [ -n "$AGY_TG_APPROVAL_URL" ]; then exec {python_bin} {hook_script}; '
+        'elif [ "$AGY_TG_SKIP_PERMS" = "1" ]; then printf \'{"decision":"allow"}\\n\'; '
+        'else printf \'{"decision":"ask"}\\n\'; fi'
+    )
+    return {
+        "enabled": True,
+        "PreToolUse": [
+            {
+                "matcher": "run_command|write_file|edit_file",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": cmd,
+                        "timeout": 130,
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def merge_hooks_json(
+    hooks_path: Path,
+    python_bin: Path | None = None,
+    hook_script: Path | None = None,
+) -> None:
+    """Create or non-destructively merge `telegram-approval` into a `hooks.json` file."""
+    py = python_bin if python_bin is not None else Path(sys.executable)
+    script = hook_script if hook_script is not None else HOOK_SCRIPT_PATH
+    existing: dict[str, Any] = {}
+    if hooks_path.is_file():
+        raw = hooks_path.read_text(encoding="utf-8")
+        if raw.strip():
+            loaded = json.loads(raw)
+            if not isinstance(loaded, dict):
+                raise ValueError(f"{hooks_path} top-level JSON must be an object")
+            existing = loaded
+
+    existing["telegram-approval"] = build_hook_entry(py, script)
+    hooks_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = hooks_path.with_suffix(".json.tmp")
+    tmp_path.write_text(
+        json.dumps(existing, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    tmp_path.replace(hooks_path)
+
+
+def inspect_hook_health(hooks_path: Path | None = None) -> tuple[bool, str]:
+    """Read-only check verifying `telegram-approval` is installed and up to date in `hooks.json`."""
+    target = (
+        hooks_path
+        if hooks_path is not None
+        else (Path.home() / ".gemini" / "config" / "hooks.json")
+    )
+    if not target.is_file():
+        return False, "未检测到 ~/.gemini/config/hooks.json"
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, f"hooks.json 解析失败 ({exc})"
+    if not isinstance(data, dict):
+        return False, "hooks.json 顶层格式无效"
+    tg_cfg = data.get("telegram-approval")
+    if not isinstance(tg_cfg, dict):
+        return False, "hooks.json 缺少 telegram-approval 配置段"
+    if tg_cfg.get("enabled") is False:
+        return False, "telegram-approval 钩子已被设为 disabled"
+    pre_list = tg_cfg.get("PreToolUse")
+    if not isinstance(pre_list, list) or not pre_list:
+        return False, "telegram-approval 缺少 PreToolUse 规则"
+    first = pre_list[0] if isinstance(pre_list[0], dict) else {}
+    matcher = str(first.get("matcher") or "")
+    hooks = first.get("hooks") if isinstance(first.get("hooks"), list) else []
+    cmd = str(hooks[0].get("command") or "") if (hooks and isinstance(hooks[0], dict)) else ""
+    if "approval_hook.py" not in cmd:
+        return False, "PreToolUse 未绑定 approval_hook.py"
+    if "write_file" not in matcher or '"decision":"ask"' not in cmd:
+        return False, "钩子规则为旧版，建议在终端运行 approval_hook.py --install 升级"
+    return True, "正常"
 
 
 def _post_approval(
@@ -62,19 +199,33 @@ def _post_approval(
 
 
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--install":
+        target = (
+            Path(sys.argv[2]).expanduser()
+            if len(sys.argv) >= 3
+            else (Path.home() / ".gemini" / "config" / "hooks.json")
+        )
+        merge_hooks_json(target)
+        sys.stdout.write(f"已写入/合并 Telegram 授权钩子配置: {target}\n")
+        return 0
+
+    if os.environ.get("AGY_TG_SKIP_PERMS", "").strip() == "1":
+        emit({"decision": "allow"})
+        return 0
+
     approval_url = os.environ.get("AGY_TG_APPROVAL_URL", "").strip()
     approval_token = os.environ.get("AGY_TG_APPROVAL_TOKEN", "").strip()
     raw_chat_id = os.environ.get("AGY_TG_CHAT_ID", "").strip()
 
-    # Outside agy-telegram-bot (or in unsafe/plan mode), delegate to normal agy policy.
+    # Outside agy-telegram-bot (e.g. direct SSH terminal agy), ask user normally with Always Allow cache.
     if not approval_url or not approval_token or not raw_chat_id:
-        emit({"decision": "allow"})
+        emit({"decision": "ask"})
         return 0
 
     try:
         chat_id = int(raw_chat_id)
     except ValueError:
-        emit({"decision": "allow"})
+        emit({"decision": "ask"})
         return 0
 
     raw_stdin = sys.stdin.read()
@@ -92,6 +243,13 @@ def main() -> int:
     tool_args: dict[str, Any] = tool_args_raw if isinstance(tool_args_raw, dict) else {}
     cwd = str(hook_input.get("cwd") or "")
     conversation_id = str(hook_input.get("conversationId") or "")
+
+    # In accept-edits/auto mode, non-protected project file edits pass immediately without popup.
+    if tool_name in ("write_file", "edit_file") and not is_protected_file_target(
+        tool_args, cwd
+    ):
+        emit({"decision": "allow"})
+        return 0
 
     try:
         result = _post_approval(
