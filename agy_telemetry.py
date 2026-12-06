@@ -1146,7 +1146,7 @@ def format_empty_turn_fallback(
             f"```text\n{cleaned_err[:800]}\n```"
         )
 
-    if state.saw_step_error:
+    if stats is None and state.saw_step_error and not state.final_result:
         return "⚠️ **本轮因步骤中断提前结束（未返回文本内容）**"
     return None
 

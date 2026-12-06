@@ -675,7 +675,7 @@ class AgyTelegramBot:
                 if (
                     not hit_eof
                     and not is_compact
-                    and not state.final_result
+                    and (not state.final_result or state.saw_step_error)
                     and cfg.conversation_id
                 ):
                     ctx_stats = await asyncio.to_thread(

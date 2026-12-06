@@ -1435,6 +1435,20 @@ class TestBotHelpers(unittest.TestCase):
                 self.assertNotEqual(sent, "(无输出)")
                 self.assertIn("git -C /repo push origin main", sent)
 
+                # Also appends interception block when turn had preliminary progress text
+                st_partial = StreamState(
+                    conversation_id=cid,
+                    final_result="正在同步更新到 GitHub Release...",
+                    saw_step_error=True,
+                    done=True,
+                )
+                bot._run_turn = AsyncMock(return_value=(st_partial, False))  # type: ignore[method-assign]
+                bot.send_final_reply.reset_mock()
+                asyncio.run(_run())
+                sent_partial = bot.send_final_reply.call_args.args[2]
+                self.assertIn("正在同步更新到 GitHub Release...", sent_partial)
+                self.assertIn("git -C /repo push origin main", sent_partial)
+
                 # Verify subsequent recovery PLANNER_RESPONSE clears last_turn_error
                 with transcript.open("a", encoding="utf-8") as fh:
                     fh.write(

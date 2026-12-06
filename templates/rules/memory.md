@@ -19,7 +19,7 @@ description: 个人长期记忆与工作准则（沟通偏好、主机环境、�
 - **严禁内部重启宿主服务**：改 Bot 代码后跑完单测，提示用户发 `/restart`，绝不执行 `systemctl restart agy-telegram-bot`。
 - **Heredoc 防误执行**：未加引号 `<<EOF` 中（含 `#` 注释）绝不写反引号或未转义命令替换语法。
 - **沙箱与只读 `/usr`**：`systemd` 不加隐式 `NoNewPrivileges` 指令以免破坏 `--sandbox`；`ProtectSystem=full` 下自装 CLI 放 `~/.local/bin`。
-- **审批与策略边界**：优先用文件读写/编辑工具减少弹窗；高危/外网发布类非沙箱命令被 `agy` 拒绝时直接给 SSH 命令，不绕道重试。
+- **审批与策略边界**：优先用文件读写/编辑工具减少弹窗；`git push`、`gh release/repo` 写操作等高危外网/系统命令会触发 `agy` 直接截断本轮，一律不尝试调用，直接输出可复制 SSH 命令。
 
 ## 4. 自进化记忆维护协议
 - 长期偏好、环境事实与高频铁律合并写入 `~/.agents/rules/memory.md`（目标 `< 3 KB`，过时即替/删）；多步骤 SOP 沉淀到 `~/.agents/skills/<name>/SKILL.md` 按需加载。
