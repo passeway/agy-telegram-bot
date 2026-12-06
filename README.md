@@ -1,6 +1,6 @@
 # Antigravity (`agy`) Telegram 双向控制机器人
 
-> **v1.1.0** · 把官方 Google Antigravity CLI（`agy`）的完整终端体验搬进个人 Telegram 对话框。
+> **v1.2.0** · 把官方 Google Antigravity CLI（`agy`）的完整终端体验搬进个人 Telegram 对话框。
 
 通过 Telegram 远程与本机官方 Antigravity CLI（`agy`）进行常驻多轮对话，支持一键切换模型与推理强度、实时查看上下文占用与账号剩余额度、`/compact` 保留记忆压缩、Markdown 代码块一键复制、以及终端命令 Telegram 按钮授权。
 

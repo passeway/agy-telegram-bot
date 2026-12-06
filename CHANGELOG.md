@@ -2,7 +2,7 @@
 
 All notable changes to `agy-telegram-bot` are documented in this file.
 
-## [Unreleased]
+## [v1.2.0] - 2026-12-06
 
 ### 新增功能与体验优化
 - **回复自动沉底至审批卡片下方**：触发命令授权弹窗时，点击按钮前保持界面稳定不跳屏；授权完成后流式进度与最终回复自动沉底至最新审批卡片正下方并清理顶部旧过渡气泡。
