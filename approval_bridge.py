@@ -35,10 +35,20 @@ class ApprovalBridge:
         self.url: str | None = None
         self.pending_approvals: dict[str, PendingApproval] = {}
         self.session_allowed_cmds: dict[int, set[str]] = defaultdict(set)
+        self.last_prompt_message_id: dict[int, int] = {}
         self._bot: Any = None
 
     def bind_bot(self, bot: Any) -> None:
         self._bot = bot
+
+    def get_last_message_id(self, chat_id: int) -> int | None:
+        return self.last_prompt_message_id.get(chat_id)
+
+    def has_pending_for_chat(self, chat_id: int) -> bool:
+        return any(
+            p.chat_id == chat_id and not p.future.done()
+            for p in self.pending_approvals.values()
+        )
 
     def clear_session_allowlist(self, chat_id: int) -> None:
         self.session_allowed_cmds.pop(chat_id, None)
@@ -311,6 +321,9 @@ class ApprovalBridge:
                 parse_mode=ParseMode.HTML,
                 reply_markup=InlineKeyboardMarkup(rows),
             )
+            mid = getattr(pending.message, "message_id", None)
+            if isinstance(mid, int):
+                self.last_prompt_message_id[chat_id] = mid
         except TelegramError as exc:
             self.pending_approvals.pop(request_id, None)
             logger.warning("Failed to send Telegram approval prompt: %s", exc)

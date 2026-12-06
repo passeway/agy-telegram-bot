@@ -1477,6 +1477,56 @@ class TestBotHelpers(unittest.TestCase):
             else:
                 os.environ["ALLOWED_USER_IDS"] = old_users
 
+    def test_final_reply_relocates_below_approval_card(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        old_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        old_users = os.environ.get("ALLOWED_USER_IDS")
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TESTTOKEN"
+            os.environ["ALLOWED_USER_IDS"] = "42"
+            bot = AgyTelegramBot()
+
+            async def _run() -> None:
+                reply_mock = AsyncMock(return_value=SimpleNamespace(message_id=105))
+                upd = SimpleNamespace(
+                    effective_chat=SimpleNamespace(id=42),
+                    effective_message=SimpleNamespace(reply_text=reply_mock),
+                )
+
+                # 1. No newer approval card -> edits status_msg in place
+                st_msg1 = SimpleNamespace(
+                    message_id=102, edit_text=AsyncMock(), delete=AsyncMock()
+                )
+                bot.approval_bridge.last_prompt_message_id[42] = 100
+                await bot.send_final_reply(upd, st_msg1, "普通回复")
+                st_msg1.edit_text.assert_awaited_once()
+                st_msg1.delete.assert_not_awaited()
+                reply_mock.assert_not_awaited()
+
+                # 2. Approval card (id=104) appeared AFTER status_msg (id=102) ->
+                #    sends fresh reply at bottom and deletes superseded upper status_msg
+                st_msg2 = SimpleNamespace(
+                    message_id=102, edit_text=AsyncMock(), delete=AsyncMock()
+                )
+                bot.approval_bridge.last_prompt_message_id[42] = 104
+                await bot.send_final_reply(upd, st_msg2, "沉底回复")
+                reply_mock.assert_awaited_once()
+                st_msg2.delete.assert_awaited_once()
+                st_msg2.edit_text.assert_not_awaited()
+
+            asyncio.run(_run())
+        finally:
+            if old_token is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = old_token
+            if old_users is None:
+                os.environ.pop("ALLOWED_USER_IDS", None)
+            else:
+                os.environ["ALLOWED_USER_IDS"] = old_users
+
 
 if __name__ == "__main__":
     unittest.main()

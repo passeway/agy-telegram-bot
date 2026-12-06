@@ -515,10 +515,38 @@ class AgyTelegramBot:
         except TelegramError as exc:
             logger.debug("Telegram edit error: %s", exc)
 
+    def _is_above_approval_card(self, chat_id: int, status_msg: Any) -> bool:
+        if status_msg is None:
+            return False
+        msg_id = getattr(status_msg, "message_id", None)
+        last_app_id = self.approval_bridge.get_last_message_id(chat_id)
+        if not isinstance(msg_id, int) or not isinstance(last_app_id, int):
+            return False
+        return msg_id < last_app_id
+
+    async def _retire_old_status_msg(self, status_msg: Any) -> None:
+        delete_fn = getattr(status_msg, "delete", None)
+        if callable(delete_fn):
+            try:
+                await delete_fn()
+                return
+            except Exception as exc:
+                logger.debug("Could not delete superseded status message: %s", exc)
+        await self.safe_edit(status_msg, "⬇️ *回复已移至下方*")
+
     async def send_final_reply(
         self, update: Update, status_msg: Any | None, text: str
     ) -> None:
+        chat = getattr(update, "effective_chat", None)
+        chat_id = getattr(chat, "id", None)
         chunks = split_markdown_chunks(text)
+        if status_msg is not None and isinstance(chat_id, int):
+            if self._is_above_approval_card(chat_id, status_msg):
+                old_msg = status_msg
+                for chunk in chunks:
+                    await self.safe_reply_md(update, chunk)
+                await self._retire_old_status_msg(old_msg)
+                return
         if status_msg is None:
             for chunk in chunks:
                 await self.safe_reply_md(update, chunk)
@@ -576,11 +604,23 @@ class AgyTelegramBot:
                 preview = state.progress_preview(verbose=cfg.verbose)
                 if preview and preview != last_preview:
                     if status_msg_box[0] is None:
+                        if not self.approval_bridge.has_pending_for_chat(chat_id):
+                            status_msg_box[0] = await self.safe_reply_md(update, preview)
+                            last_preview = preview
+                            last_edit_ts = now
+                    elif (
+                        not self.approval_bridge.has_pending_for_chat(chat_id)
+                        and self._is_above_approval_card(chat_id, status_msg_box[0])
+                    ):
+                        old_msg = status_msg_box[0]
                         status_msg_box[0] = await self.safe_reply_md(update, preview)
+                        await self._retire_old_status_msg(old_msg)
+                        last_preview = preview
+                        last_edit_ts = now
                     else:
                         await self.safe_edit(status_msg_box[0], preview)
-                    last_preview = preview
-                    last_edit_ts = now
+                        last_preview = preview
+                        last_edit_ts = now
 
     async def execute_prompt(
         self,
@@ -641,7 +681,9 @@ class AgyTelegramBot:
                 if chat_id in self.cancelled_chats:
                     await self._close_session(chat_id)
                     if status_msg_box[0] is not None:
-                        await self.safe_edit(status_msg_box[0], "🛑 任务已中断。")
+                        await self.send_final_reply(
+                            update, status_msg_box[0], "🛑 任务已中断。"
+                        )
                     return
 
                 if hit_eof:
