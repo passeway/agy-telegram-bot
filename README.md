@@ -1,6 +1,6 @@
 # Antigravity (`agy`) Telegram 双向控制机器人
 
-> **v1.3.0** · 把官方 Google Antigravity CLI（`agy`）的完整终端体验搬进个人 Telegram 对话框。
+> **v1.3.1** · 把官方 Google Antigravity CLI（`agy`）的完整终端体验搬进个人 Telegram 对话框。
 
 通过 Telegram 远程与本机官方 Antigravity CLI（`agy`）进行常驻多轮对话，支持一键切换模型与推理强度、实时查看上下文占用与账号剩余额度、`/compact` 保留记忆压缩、Markdown 代码块一键复制、以及终端命令 Telegram 按钮授权。
 
@@ -107,7 +107,7 @@ agy-tg audit -n 20      # 查看最近命令/受控文件审批审计记录（�
 
 ```bash
 .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/pytest test_core_parsers.py test_parser.py test_ops_and_audit.py -q
+.venv/bin/pytest tests -q
 ```
 
 ## 项目结构
@@ -115,20 +115,21 @@ agy-tg audit -n 20      # 查看最近命令/受控文件审批审计记录（�
 - `bot.py`：核心配置装配、轮次执行主循环、热重启与路由注册
 - `handlers/`：`commands.py`（斜杠命令与面板回调）、`messaging.py`（消息安全收发、排队、引用与媒体组聚合）
 - `services/`：`session_service.py`（常驻会话生命周期、预热、空闲休眠与 `agy` 子命令遥测）
+- `telemetry/`：`command_guard.py`（严格只读命令白名单与 `PATH` 校验）、`cli_parsers.py`（`agy` CLI 输出解析与格式化）、`session_reader.py`（本地上下文、历史会话与记忆/技能读取），`agy_telemetry.py` 保留兼容导出门面
 - `ui/`：`cards.py`（Telegram HTML 仪表盘、模型/强度选择器、权限与历史会话卡片构建）
 - `approval_bridge.py` & `audit_log.py`：本机回环审批 HTTP 服务（`127.0.0.1:0`）、会话放行、按钮授权回调与 `0600` JSONL 审批审计日志
 - `diagnostics.py` & `agy_tg.py`：统一启动/运维健康自检与 `agy-tg` 轻量运维 CLI（`doctor` / `status` / `logs` / `audit`）
 - `session_runtime.py`：原子状态存储（`.lock`）、常驻会话进程管理、上传文件名净化与参数校验
-- `agy_telemetry.py`：CLI 输出解析、上下文与历史会话扫描、HTML 报告渲染
 - `stream_parser.py`：`agy --output-format stream-json` 事件流解析
-- `tg_markdown.py`：Markdown → 结构化 Telegram HTML 转换与代码块安全分段
+- `tg_markdown.py`：Markdown → 结构化 Telegram HTML 转换与短代码块不腰斩安全分段
 - `approval_hook.py` & `hooks.json`：Antigravity `PreToolUse` 命令与受控文件授权钩子
+- `tests/` & `conftest.py`：隔离运行时文件的模块化单元测试套件（100 项）
 - `templates/`：跨机开箱可用的脱敏长期记忆（`rules/memory.md`）与按需技能模板（`skills/*/SKILL.md`）
 
 ## 安全与合规说明
 
 - **开启 Telegram 两步验证（2FA）**：由于白名单 Telegram 账号可直接控制本机 `agy` 会话与审批命令，请务必为你的 Telegram 账号开启「两步验证密码（Two-Step Verification）」与客户端锁屏密码。
-- **服务端 `unsafe` 硬锁**：默认关闭 Telegram 内切换 `unsafe` 全自动免确认模式的入口（`ALLOW_UNSAFE_MODE=false`），同时「本会话允许」按钮严格限制在只读诊断与测试命令白名单内；`rm`、`chmod`、`dd`、`curl`、`ssh` 等写操作或外连命令始终要求单次显式确认。
+- **服务端 `unsafe` 硬锁**：默认关闭 Telegram 内切换 `unsafe` 全自动免确认模式的入口（`ALLOW_UNSAFE_MODE=false`），同时「本会话允许」按钮严格限制在经子进程 `PATH` 与 `root` 系统只读目录验证的纯只读系统命令白名单内；写操作、外连及受外部/仓库配置驱动的工具（如 `git`、`rg`、`pytest`、`sort`、`rm`、`curl`、`ssh` 等）始终要求单次显式确认。
 - **官方原生合规调用**：本项目仅通过调用未修改的官方 `agy` CLI 与官方 `PreToolUse` 钩子提供个人远程交互界面，不提取凭据、不绕过官方运行时、不做对外共享或模型代理。请务必仅将 `ALLOWED_USER_IDS` 设为本人 ID 自用，遵守 Google Antigravity 服务条款。
 
 ## 开源协议

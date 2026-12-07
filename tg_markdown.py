@@ -245,9 +245,25 @@ def split_markdown_chunks(text: str, max_len: int = 3400) -> list[str]:
             buf.append(reopen)
             buf_len = len(reopen) + 1
 
-    for line in text.splitlines():
+    lines = text.splitlines()
+    total_lines = len(lines)
+    for idx, line in enumerate(lines):
         stripped = line.strip()
         is_fence = stripped.startswith("```")
+
+        # Keep short fenced code blocks intact on the next chunk instead of splitting mid-block.
+        if is_fence and open_fence_lang is None and buf:
+            block_len = len(line) + 1
+            closed = False
+            for lookahead in range(idx + 1, total_lines):
+                block_len += len(lines[lookahead]) + 1
+                if lines[lookahead].strip().startswith("```"):
+                    closed = True
+                    break
+                if block_len > max_len:
+                    break
+            if closed and block_len <= max_len and (buf_len + block_len) > max_len:
+                _flush()
 
         if buf and (buf_len + len(line) + 1) > max_len:
             _flush()
@@ -255,11 +271,11 @@ def split_markdown_chunks(text: str, max_len: int = 3400) -> list[str]:
         if len(line) > max_len:
             if buf:
                 _flush()
-            for idx in range(0, len(line), max_len):
-                part = line[idx : idx + max_len]
+            for pos in range(0, len(line), max_len):
+                part = line[pos : pos + max_len]
                 buf.append(part)
                 buf_len += len(part) + 1
-                if idx + max_len < len(line):
+                if pos + max_len < len(line):
                     _flush()
         else:
             buf.append(line)

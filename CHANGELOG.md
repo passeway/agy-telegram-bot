@@ -2,6 +2,18 @@
 
 All notable changes to `agy-telegram-bot` are documented in this file.
 
+## [v1.3.1] - 2026-12-07
+
+### 安全与配置加固
+- **「本会话允许」严格只读化与 `PATH` 实体校验**：撤出可写文件、可执行代码及受外部/仓库配置驱动的工具（`sort`、`uniq`、`tree`、`fd`、`pytest`、`ruff`、`mypy`、`cargo`、`git`、`rg`、`docker`、`gh` 等一律强制单次审批）；所有白名单命令按子进程真实 `PATH`（经 `approval_hook.py` 透传 `path_env`）验证首个命中可执行文件位于 `root` 属主系统只读路径（堵死 `/tmp/ls`、`~/.local/bin/ls` 阴影劫持与相对 `PATH` 绕过，并兼容 Ubuntu `/usr/lib` 系统软链）。
+- **钩子健康检查与自定义审计保护补全**：`inspect_hook_health()` 分别校验 `run_command` / `write_file` / `edit_file` 及命令内 Python/脚本真实存在性；运行时将实际 `AGY_TG_AUDIT_LOG` 透传给钩子，与 `.env` 路径取并集保护（含 `.1` 备份与 `.lock` 锁文件），并将 `telemetry/` 子包纳入受控写保护。
+- **审计配置单一来源与轮转读取闭环**：修复 `.env.example` 中 `AGY_AUDIT_LOG=` 留空误关审计的问题（留空走默认路径，仅 `off`/`none`/`false`/`0` 关闭）；`agy-tg` CLI 自动加载 `.env`，`audit --json` 统一返回 `{"enabled", "path", "entries"}` 区分禁用态与空记录；`read_recent_audit_entries()` 与 `count_audit_entries()` 自动合并 `.1` 轮转备份历史。
+
+### 可靠性与体验优化
+- **启动期 `/stop` 竞态与严格重启预检**：会话延迟启动返回后、发送 prompt 前复检取消状态并关闭新启会话；`_preflight_syntax_check()` 遇到任一必需核心模块缺失直接中止热重启。
+- **短代码块不腰斩分段**：`tg_markdown.py` 的 `split_markdown_chunks()` 优先在完整短代码块之前切分消息，保持移动端一键复制整段命令的完整性，超长代码块仍维持围栏平衡切分。
+- **深度模块化与测试套件规整**：将 `agy_telemetry.py`（1,514 行）拆为 `telemetry/`（`command_guard.py`、`cli_parsers.py`、`session_reader.py`，保留 `agy_telemetry.py` 兼容门面）；将测试拆入 `tests/` 5 个模块化文件并新增 `conftest.py` 彻底隔离运行时文件，全仓库单文件均控制在 1,000 行以内，自动化单元测试扩充至 **100 项**。
+
 ## [v1.3.0] - 2026-12-07
 
 ### 架构模块化重构

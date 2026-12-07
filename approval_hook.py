@@ -160,7 +160,7 @@ def is_protected_file_target(
         return True
 
     protected_dir = (app_dir if app_dir is not None else BOT_APP_DIR).resolve()
-    for subdir_name in (".venv", ".git", "handlers", "services", "ui"):
+    for subdir_name in (".venv", ".git", "handlers", "services", "telemetry", "ui"):
         sub_dir = protected_dir / subdir_name
         if resolved == sub_dir or sub_dir in resolved.parents:
             return True

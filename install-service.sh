@@ -32,7 +32,7 @@ chmod 750 "${APP_DIR}"
 chmod 600 "${ENV_FILE}"
 mkdir -p "${APP_DIR}/uploads"
 chmod 700 "${APP_DIR}/uploads"
-chmod -R go-w "${APP_DIR}/.venv" "${APP_DIR}/.git" "${APP_DIR}/__pycache__" "${APP_DIR}/handlers" "${APP_DIR}/services" "${APP_DIR}/ui" 2>/dev/null || true
+chmod -R go-w "${APP_DIR}/.venv" "${APP_DIR}/.git" "${APP_DIR}/__pycache__" "${APP_DIR}/handlers" "${APP_DIR}/services" "${APP_DIR}/telemetry" "${APP_DIR}/ui" 2>/dev/null || true
 
 # Install lightweight operations CLI wrapper (`agy-tg`) into ~/.local/bin
 LOCAL_BIN_DIR="${RUN_HOME}/.local/bin"

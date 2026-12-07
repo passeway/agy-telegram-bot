@@ -1,0 +1,871 @@
+"""Unit tests for stream_parser and bot configuration/command building."""
+
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from agy_telemetry import format_credits_value
+from bot import (
+    AgyTelegramBot,
+    BotStateStore,
+    ChatConfig,
+    _readline_safe,
+    approval_command_key,
+    estimate_context_window,
+    format_agy_usage_output,
+    format_context_report,
+    format_empty_turn_fallback,
+    format_memory_report,
+    format_resume_report,
+    format_tokens,
+    format_turn_footer,
+    group_models_by_family,
+    has_explicit_effort_suffix,
+    is_valid_conversation_id,
+    is_valid_model_spec,
+    list_recent_sessions,
+    load_dotenv,
+    normalize_passthrough_command,
+    parse_agy_credits_output,
+    parse_agy_models_output,
+    parse_env_models,
+    read_context_stats,
+    read_memory_snapshot,
+    sanitize_upload_filename,
+)
+from stream_parser import StreamState
+from tg_markdown import markdown_to_telegram_html, split_markdown_chunks
+
+
+class TestStreamParser(unittest.TestCase):
+    def test_native_agy_stream_json_events(self) -> None:
+        """Test exact NDJSON format emitted by local `agy --output-format stream-json`."""
+        state = StreamState()
+        lines = [
+            "warning: --mode auto is not available for this account; continuing in the default mode.",
+            json.dumps({
+                "event": "init",
+                "conversation_id": "4f49a94a-a8dc-4f98-a7df-93e3b92597fd",
+                "init": {"cwd": "/root", "permission_mode": "request-review"},
+            }),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "4f49a94a-a8dc-4f98-a7df-93e3b92597fd",
+                    "step_index": 0,
+                    "state": "DONE",
+                    "step_type": "user_input",
+                },
+            }),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "4f49a94a-a8dc-4f98-a7df-93e3b92597fd",
+                    "step_index": 1,
+                    "state": "ACTIVE",
+                    "step_type": "run_command",
+                },
+            }),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "4f49a94a-a8dc-4f98-a7df-93e3b92597fd",
+                    "step_index": 1,
+                    "state": "DONE",
+                    "step_type": "run_command",
+                },
+            }),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "4f49a94a-a8dc-4f98-a7df-93e3b92597fd",
+                    "step_index": 2,
+                    "state": "ACTIVE",
+                    "step_type": "agent_response",
+                    "text_delta": "Hello",
+                },
+            }),
+            json.dumps({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "4f49a94a-a8dc-4f98-a7df-93e3b92597fd",
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": " World\n",
+                },
+            }),
+            json.dumps({
+                "event": "result",
+                "result": {
+                    "conversation_id": "4f49a94a-a8dc-4f98-a7df-93e3b92597fd",
+                    "status": "SUCCESS",
+                    "response": "Hello World\n",
+                },
+            }),
+        ]
+        for line in lines:
+            state.feed_line(line)
+
+        self.assertEqual(state.conversation_id, "4f49a94a-a8dc-4f98-a7df-93e3b92597fd")
+        self.assertEqual(state.tool_history, ["run_command"])
+        self.assertIsNone(state.active_tool)
+        self.assertTrue(state.done)
+        self.assertEqual(state.final_text(), "Hello World")
+
+    def test_type_based_stream_compat(self) -> None:
+        state = StreamState()
+        state.feed_line(json.dumps({"type": "init", "session_id": "conv-123"}))
+        state.feed_line(json.dumps({"type": "tool_use", "tool_name": "read_file", "tool_id": "t1"}))
+        # Tool calls hidden by default, shown when verbose=True
+        self.assertEqual(state.progress_preview(verbose=False), "")
+        self.assertIn("read_file", state.progress_preview(verbose=True))
+        state.feed_line(json.dumps({"type": "tool_result", "tool_id": "t1", "status": "success"}))
+        state.feed_line(json.dumps({"type": "assistant", "delta": True, "text": "All good."}))
+        self.assertEqual(state.progress_preview(verbose=False), "All good.")
+        self.assertIn("read_file", state.progress_preview(verbose=True))
+        self.assertIn("All good.", state.progress_preview(verbose=True))
+        state.feed_line(json.dumps({"type": "result", "status": "success", "response": "All good."}))
+
+        self.assertEqual(state.conversation_id, "conv-123")
+        self.assertEqual(state.tool_history, ["read_file"])
+        self.assertEqual(state.final_text(), "All good.")
+
+    def test_non_json_fallback(self) -> None:
+        state = StreamState()
+        state.feed_line("plain output line")
+        self.assertEqual(state.final_text(), "plain output line")
+
+
+class TestBotHelpers(unittest.TestCase):
+    def setUp(self) -> None:
+        import bot as bot_mod
+
+        self._iso_tmp = tempfile.TemporaryDirectory()
+        iso_dir = Path(self._iso_tmp.name)
+        self._orig_state_file = bot_mod.STATE_FILE
+        self._orig_audit_file = bot_mod.AUDIT_LOG_FILE
+        self._orig_restart_marker = bot_mod.RESTART_MARKER
+        bot_mod.STATE_FILE = iso_dir / "state.json"
+        bot_mod.AUDIT_LOG_FILE = iso_dir / "approval_audit.jsonl"
+        bot_mod.RESTART_MARKER = iso_dir / ".restart_notify.json"
+
+    def tearDown(self) -> None:
+        import bot as bot_mod
+
+        bot_mod.STATE_FILE = self._orig_state_file
+        bot_mod.AUDIT_LOG_FILE = self._orig_audit_file
+        bot_mod.RESTART_MARKER = self._orig_restart_marker
+        self._iso_tmp.cleanup()
+
+    def test_state_store_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            defaults = ChatConfig(workdir="/root", mode="accept-edits", sandbox=True)
+            store = BotStateStore(state_path, defaults)
+            cfg = store.get(10001)
+            cfg.conversation_id = "abc-999"
+            cfg.workdir = "/tmp"
+            cfg.verbose = True
+            store.save()
+
+            store2 = BotStateStore(state_path, defaults)
+            loaded = store2.get(10001)
+            self.assertEqual(loaded.conversation_id, "abc-999")
+            self.assertEqual(loaded.workdir, "/tmp")
+            self.assertTrue(loaded.verbose)
+
+    def test_load_dotenv_and_cmd_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text('TEST_KEY_AGY="hello_world"\n', encoding="utf-8")
+            os.environ.pop("TEST_KEY_AGY", None)
+            load_dotenv(env_path)
+            self.assertEqual(os.environ.get("TEST_KEY_AGY"), "hello_world")
+            os.environ.pop("TEST_KEY_AGY", None)
+
+        old_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        old_users = os.environ.get("ALLOWED_USER_IDS")
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TESTTOKEN"
+            os.environ["ALLOWED_USER_IDS"] = "42"
+            bot = AgyTelegramBot()
+            cfg = ChatConfig(
+                conversation_id="conv-1",
+                workdir="/root",
+                model="flash",
+                mode="accept-edits",
+                sandbox=True,
+                skip_permissions=False,
+            )
+            cmd = bot.build_agy_cmd(cfg, extra_dirs=["/tmp/uploads"])
+            self.assertIn("--input-format", cmd)
+            self.assertIn("--output-format", cmd)
+            self.assertIn("stream-json", cmd)
+            self.assertIn("-r", cmd)
+            self.assertIn("conv-1", cmd)
+            self.assertIn("--add-dir", cmd)
+            self.assertIn("/tmp/uploads", cmd)
+            self.assertIn("--sandbox", cmd)
+            self.assertIn("--mode", cmd)
+        finally:
+            if old_token is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = old_token
+            if old_users is None:
+                os.environ.pop("ALLOWED_USER_IDS", None)
+            else:
+                os.environ["ALLOWED_USER_IDS"] = old_users
+
+    def test_parse_agy_models_output(self) -> None:
+        json_out = json.dumps(
+            [
+                {"slug": "gemini-4-neon-high", "display_name": "Gemini 4 Neon (High)"},
+                {"slug": "gemini-4-carbon-high", "display_name": "Gemini 4 Carbon (High)"},
+            ]
+        )
+        self.assertEqual(
+            parse_agy_models_output(json_out),
+            [
+                ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+                ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+            ],
+        )
+
+        table_out = (
+            "SLUG                   NAME                    DEFAULT\n"
+            "------------------------------------------------------\n"
+            "gemini-4-neon-high     Gemini 4 Neon (High)    *\n"
+            "gemini-4-neon-low      Gemini 4 Neon (Low)\n"
+        )
+        self.assertEqual(
+            parse_agy_models_output(table_out),
+            [
+                ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+                ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+            ],
+        )
+
+        bullet_out = (
+            "Available models:\n"
+            "* gemini-4-neon-high - Gemini 4 Neon (High)\n"
+            "  Gemini 4 Carbon (High) (gemini-4-carbon-high)\n"
+        )
+        self.assertEqual(
+            parse_agy_models_output(bullet_out),
+            [
+                ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+                ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+            ],
+        )
+
+    def test_parse_env_models(self) -> None:
+        self.assertEqual(
+            parse_env_models("gemini-4-neon-high=Neon High, gemini-4-carbon-high"),
+            [
+                ("gemini-4-neon-high", "Neon High"),
+                ("gemini-4-carbon-high", "gemini-4-carbon-high"),
+            ],
+        )
+
+    def test_format_agy_usage_output(self) -> None:
+        sample = json.dumps(
+            {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                                "buckets": [
+                                    {
+                                        "window": "weekly",
+                                        "remaining_fraction": 0.82,
+                                        "reset_time": "2026-12-10T00:51:15Z",
+                                    },
+                                    {
+                                        "window": "5h",
+                                        "remaining_fraction": 0.86,
+                                        "reset_time": "2026-12-04T18:20:38Z",
+                                    },
+                                ],
+                            },
+                            {
+                                "name": "Claude and GPT models",
+                                "description": "Models within this group: Claude Opus 5.5",
+                                "buckets": [
+                                    {
+                                        "window": "weekly",
+                                        "remaining_fraction": 0,
+                                        "reset_time": "2026-12-10T15:30:08Z",
+                                    },
+                                    {
+                                        "window": "5h",
+                                        "disabled": True,
+                                        "remaining_fraction": 1,
+                                    },
+                                ],
+                            },
+                        ]
+                    },
+                },
+            }
+        )
+        fixed_now = datetime(2026, 12, 4, 14, 15, 0, tzinfo=timezone.utc)
+        rendered = format_agy_usage_output(sample, now=fixed_now)
+        self.assertIn("Gemini Models", rendered)
+        self.assertIn("82%", rendered)
+        self.assertIn("86%", rendered)
+        self.assertIn("Claude and GPT models", rendered)
+        self.assertIn("0%", rendered)
+        self.assertIn("暂不可用", rendered)
+        self.assertIn("4小时5分钟后重置", rendered)
+
+        credits_json = json.dumps(
+            {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "credits",
+                    "data": {
+                        "remaining_credits": 42,
+                        "upgrade_uri": "https://antigravity.google/g1-upgrade",
+                    },
+                },
+            }
+        )
+        cinfo = parse_agy_credits_output(credits_json)
+        self.assertTrue(cinfo.logged_in)
+        self.assertEqual(cinfo.remaining_credits, 42)
+        self.assertEqual(format_credits_value(cinfo.remaining_credits), "42")
+        self.assertIn("g1-upgrade", cinfo.upgrade_uri)
+
+        rendered_with_credits = format_agy_usage_output(
+            sample,
+            now=fixed_now,
+            credits_info=cinfo,
+        )
+        self.assertIn("<b>AI Credits</b>  <code>42</code>", rendered_with_credits)
+        self.assertIn("https://antigravity.google/g1-upgrade", rendered_with_credits)
+
+    def test_approval_command_key(self) -> None:
+        self.assertEqual(approval_command_key("free -h"), "free")
+        self.assertEqual(approval_command_key("/usr/bin/df -h"), "df")
+        self.assertIsNone(approval_command_key("git status -s"))
+        self.assertEqual(approval_command_key("systemctl status agy-telegram-bot"), "systemctl status")
+        self.assertIsNone(approval_command_key("free -h && rm -rf /tmp/x"))
+        self.assertIsNone(approval_command_key("df -h | grep /"))
+        self.assertIsNone(approval_command_key("bash -c 'free -h'"))
+        self.assertIsNone(approval_command_key("python3 -c 'print(1)'"))
+        self.assertIsNone(approval_command_key("free -h", bypass_sandbox=True))
+
+    def test_context_stats_and_formatting(self) -> None:
+        self.assertEqual(format_tokens(512), "512")
+        self.assertEqual(format_tokens(161_224), "161.2K")
+        self.assertEqual(format_tokens(1_048_576), "1M")
+        self.assertEqual(estimate_context_window("gemini-4-neon-high"), 1_048_576)
+        self.assertEqual(estimate_context_window("claude-opus-5-5"), 200_000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brain_dir = Path(tmp)
+            cid = "test-conv-123"
+            log_dir = brain_dir / cid / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True)
+            transcript = log_dir / "transcript.jsonl"
+            transcript.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "USER_INPUT", "content": "hi"}),
+                        json.dumps(
+                            {
+                                "type": "PLANNER_RESPONSE",
+                                "model": "gemini-4-neon-high",
+                                "input_tokens": 10000,
+                                "cache_read_tokens": 0,
+                                "output_tokens": 100,
+                            }
+                        ),
+                        json.dumps({"type": "USER_INPUT", "content": "more"}),
+                        json.dumps(
+                            {
+                                "type": "PLANNER_RESPONSE",
+                                "model": "gemini-4-neon-high",
+                                "input_tokens": 4000,
+                                "cache_read_tokens": 156000,
+                                "output_tokens": 450,
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            stats = read_context_stats(cid, brain_dir=brain_dir)
+            self.assertIsNotNone(stats)
+            assert stats is not None
+            self.assertEqual(stats.user_turns, 2)
+            self.assertEqual(stats.model_calls, 2)
+            self.assertEqual(stats.context_tokens, 160000)
+            self.assertAlmostEqual(stats.cache_hit_ratio, 156000 / 160000)
+            self.assertEqual(stats.last_model, "gemini-4-neon-high")
+
+            cfg = ChatConfig(conversation_id=cid, workdir="/root")
+            report = format_context_report(cfg, stats)
+            self.assertIn("160.0K / 1M", report)
+            self.assertIn("缓存命中 98%", report)
+            self.assertIn("gemini-4-neon-high", report)
+
+            st = StreamState()
+            st.feed_line(
+                json.dumps(
+                    {
+                        "event": "result",
+                        "result": {
+                            "status": "SUCCESS",
+                            "response": "ok",
+                            "duration_seconds": 2.34,
+                            "usage": {"input_tokens": 4000, "cache_read_tokens": 156000},
+                        },
+                    }
+                )
+            )
+            self.assertEqual(st.duration_seconds, 2.34)
+            footer = format_turn_footer(stats, st)
+            self.assertIn("上下文 160.0K/1M", footer)
+            self.assertIn("缓存 98%", footer)
+            self.assertIn("耗时 2.3s", footer)
+
+            # Append a compaction CHECKPOINT and verify post-compact telemetry
+            with transcript.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "type": "CHECKPOINT",
+                            "source": "SYSTEM",
+                            "input_tokens": 2000,
+                            "cache_read_tokens": 160000,
+                            "output_tokens": 4200,
+                            "content": "# Resuming from a compaction\nSummary...",
+                        }
+                    )
+                    + "\n"
+                )
+            compact_stats = read_context_stats(cid, brain_dir=brain_dir)
+            self.assertIsNotNone(compact_stats)
+            assert compact_stats is not None
+            self.assertEqual(compact_stats.checkpoints, 1)
+            self.assertTrue(compact_stats.compacted_after_last_call)
+            self.assertEqual(compact_stats.pre_compact_context_tokens, 160000)
+            self.assertEqual(compact_stats.context_tokens, 4200)
+
+            compact_report = format_context_report(cfg, compact_stats)
+            self.assertIn("已压缩检查点", compact_report)
+            self.assertIn("160.0K", compact_report)
+            self.assertIn("~4.2K", compact_report)
+            self.assertIn("1</b> 次压缩", compact_report)
+
+            compact_footer = format_turn_footer(compact_stats, st)
+            self.assertIn("已压缩 160.0K → ~4.2K", compact_footer)
+
+            # Next turn after compaction updates exact context tokens
+            with transcript.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "type": "PLANNER_RESPONSE",
+                            "model": "gemini-4-neon-high",
+                            "input_tokens": 14500,
+                            "cache_read_tokens": 0,
+                            "output_tokens": 320,
+                        }
+                    )
+                    + "\n"
+                )
+            after_stats = read_context_stats(cid, brain_dir=brain_dir)
+            assert after_stats is not None
+            self.assertFalse(after_stats.compacted_after_last_call)
+            self.assertEqual(after_stats.checkpoints, 1)
+            self.assertEqual(after_stats.context_tokens, 14500)
+
+            # StreamState bare /compact checkpoint handling
+            compact_stream = StreamState()
+            compact_stream.feed_line(
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {"step_type": "checkpoint", "state": "ACTIVE"},
+                    }
+                )
+            )
+            self.assertIn("正在压缩", compact_stream.progress_preview(verbose=False))
+            compact_stream.feed_line(
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {"step_type": "checkpoint", "state": "DONE"},
+                    }
+                )
+            )
+            compact_stream.feed_line(
+                json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": ""}})
+            )
+            self.assertIn("已压缩", compact_stream.final_text())
+
+    def test_markdown_to_telegram_html(self) -> None:
+        sample = (
+            "## 总览\n\n"
+            "### 重启步骤\n\n"
+            "编辑了 [bot.py](file:///path/to/agy-telegram-bot/bot.py#L10) 和 `state.json`。\n\n"
+            "```bash\n"
+            "systemctl restart agy-telegram-bot\n"
+            "echo \"a < b && c > d\"\n"
+            "```\n\n"
+            "- **第一项**：*斜体*\n"
+            "> 引用提示\n"
+            "详情见 [官方文档](https://antigravity.google/docs)\n\n"
+            "| 命令 | 说明 |\n"
+            "| --- | --- |\n"
+            "| /status | 查看状态 |\n"
+        )
+        rendered = markdown_to_telegram_html(sample)
+        self.assertIn("▎<b>总览</b>", rendered)
+        self.assertIn("▸ <b>重启步骤</b>", rendered)
+        self.assertIn("<code>bot.py</code>", rendered)
+        self.assertIn("<code>state.json</code>", rendered)
+        self.assertIn(
+            '<pre><code class="language-bash">systemctl restart agy-telegram-bot\n'
+            'echo "a &lt; b &amp;&amp; c &gt; d"</code></pre>',
+            rendered,
+        )
+        self.assertIn("· <b>第一项</b>：<i>斜体</i>", rendered)
+        self.assertIn("<blockquote>引用提示</blockquote>", rendered)
+        self.assertIn("<blockquote>· <b>/status</b> — 查看状态</blockquote>", rendered)
+        self.assertIn('<a href="https://antigravity.google/docs">官方文档</a>', rendered)
+
+    def test_split_markdown_chunks_preserves_fences(self) -> None:
+        big_code = "```bash\n" + "\n".join(f"echo line_{i}" for i in range(40)) + "\n```"
+        chunks = split_markdown_chunks(big_code, max_len=150)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertTrue(chunk.startswith("```bash\n"))
+            self.assertTrue(chunk.endswith("\n```"))
+            rendered = markdown_to_telegram_html(chunk)
+            self.assertIn('<pre><code class="language-bash">', rendered)
+            self.assertIn("</code></pre>", rendered)
+
+    def test_list_recent_sessions_and_resume_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            brain_dir = Path(tmp)
+            for idx, (cid, req) in enumerate(
+                [("conv-aaa-1111", "排查 nginx 报错"), ("conv-bbb-2222", "优化 Telegram 卡片")]
+            ):
+                log_dir = brain_dir / cid / ".system_generated" / "logs"
+                log_dir.mkdir(parents=True)
+                transcript = log_dir / "transcript.jsonl"
+                transcript.write_text(
+                    "\n".join(
+                        [
+                            json.dumps(
+                                {
+                                    "type": "USER_INPUT",
+                                    "content": f"<USER_REQUEST>\n{req}\n</USER_REQUEST>",
+                                }
+                            ),
+                            json.dumps(
+                                {
+                                    "type": "PLANNER_RESPONSE",
+                                    "model": "gemini-4-neon-high",
+                                    "input_tokens": 5000,
+                                    "cache_read_tokens": 20000,
+                                    "output_tokens": 300,
+                                }
+                            ),
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                os.utime(transcript, (1700000000 + idx * 60, 1700000000 + idx * 60))
+
+            sessions = list_recent_sessions(limit=5, brain_dir=brain_dir)
+            self.assertEqual(len(sessions), 2)
+            self.assertEqual(sessions[0].conversation_id, "conv-bbb-2222")
+            self.assertEqual(sessions[0].last_prompt, "优化 Telegram 卡片")
+            self.assertEqual(sessions[0].context_tokens, 25000)
+
+            cfg = ChatConfig(conversation_id="conv-bbb-2222")
+            report = format_resume_report(cfg, sessions)
+            self.assertIn("历史会话列表", report)
+            self.assertIn("优化 Telegram 卡片", report)
+            self.assertIn("排查 nginx 报错", report)
+            self.assertIn("25.0K", report)
+
+    def test_markdown_math_and_globs_not_italicized(self) -> None:
+        rendered = markdown_to_telegram_html("计算 2*3 + 4*5 以及 /root/*.py/*.js，但保留 *真正斜体*。")
+        self.assertIn("2*3 + 4*5", rendered)
+        self.assertIn("/root/*.py/*.js", rendered)
+        self.assertIn("<i>真正斜体</i>", rendered)
+
+    def test_readline_safe_handles_oversized_lines(self) -> None:
+        async def _check() -> None:
+            reader = asyncio.StreamReader(limit=64)
+            long_line = (b"x" * 250) + b"\nshort\n"
+            reader.feed_data(long_line)
+            reader.feed_eof()
+            first = await _readline_safe(reader)
+            second = await _readline_safe(reader)
+            eof = await _readline_safe(reader)
+            self.assertEqual(first, b"x" * 250 + b"\n")
+            self.assertEqual(second, b"short\n")
+            self.assertEqual(eof, b"")
+
+        asyncio.run(_check())
+
+    def test_state_store_corrupt_key_resilience_and_preflight(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "not_an_int": {"workdir": "/bad"},
+                        "8888": {"workdir": "/good", "verbose": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            store = BotStateStore(state_path, ChatConfig(workdir="/default"))
+            self.assertIn(8888, store.chats)
+            self.assertEqual(store.get(8888).workdir, "/good")
+            self.assertTrue(store.get(8888).verbose)
+
+        old_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        old_users = os.environ.get("ALLOWED_USER_IDS")
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TESTTOKEN"
+            os.environ["ALLOWED_USER_IDS"] = "42"
+            bot = AgyTelegramBot()
+            self.assertIsNone(bot._preflight_syntax_check())
+        finally:
+            if old_token is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = old_token
+            if old_users is None:
+                os.environ.pop("ALLOWED_USER_IDS", None)
+            else:
+                os.environ["ALLOWED_USER_IDS"] = old_users
+
+    def test_group_models_by_family_and_effort(self) -> None:
+        raw_models = [
+            ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+            ("gemini-4-carbon-xhigh", "Gemini 4 Carbon (Extra High)"),
+            ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+            ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+            ("claude-opus-5-5", "Claude Opus 5.5"),
+        ]
+        families = group_models_by_family(raw_models)
+        self.assertEqual(len(families), 3)
+
+        neon = families[0]
+        self.assertEqual(neon.name, "Gemini 4 Neon")
+        self.assertFalse(neon.uses_effort_flag)
+        self.assertEqual([v.tier for v in neon.variants], ["low", "high"])
+
+        carbon = families[1]
+        self.assertEqual(carbon.name, "Gemini 4 Carbon")
+        self.assertEqual([v.tier for v in carbon.variants], ["medium", "high", "xhigh"])
+
+        opus = families[2]
+        self.assertEqual(opus.name, "Claude Opus 5.5")
+        self.assertTrue(opus.uses_effort_flag)
+
+        self.assertTrue(has_explicit_effort_suffix("gemini-4-neon-high"))
+        self.assertFalse(has_explicit_effort_suffix("claude-opus-5-5"))
+
+    def test_state_lock_file_and_subcommand_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            store = BotStateStore(state_path, ChatConfig(workdir="/root"))
+            store.get(12345).model = "gemini-4-neon-high"
+            store.save()
+            self.assertTrue(state_path.is_file())
+            self.assertTrue((Path(tmp) / "state.json.lock").is_file())
+            self.assertFalse((Path(tmp) / "state.tmp").exists())
+
+        old_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        old_users = os.environ.get("ALLOWED_USER_IDS")
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TESTTOKEN"
+            os.environ["ALLOWED_USER_IDS"] = "42"
+            bot = AgyTelegramBot()
+            bot.agy_bin = "/bin/sleep"
+
+            async def _check_timeout() -> tuple[int, str, str]:
+                return await bot._run_agy_subcommand("5", [], "timed out", timeout=0.15)
+
+            rc, out, err = asyncio.run(_check_timeout())
+            self.assertEqual(rc, -1)
+            self.assertEqual(out, "")
+            self.assertEqual(err, "timed out")
+        finally:
+            if old_token is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = old_token
+            if old_users is None:
+                os.environ.pop("ALLOWED_USER_IDS", None)
+            else:
+                os.environ["ALLOWED_USER_IDS"] = old_users
+
+    def test_approval_hook_stdlib_passthrough(self) -> None:
+        import subprocess
+        import sys
+
+        hook_path = Path(__file__).resolve().parent.parent / "approval_hook.py"
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("AGY_TG_")
+        }
+        proc = subprocess.run(
+            [sys.executable, str(hook_path)],
+            input="{}",
+            capture_output=True,
+            text=True,
+            env=clean_env,
+            timeout=5,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(proc.stdout.strip()), {"decision": "ask"})
+
+        skip_env = dict(clean_env, AGY_TG_SKIP_PERMS="1")
+        proc_skip = subprocess.run(
+            [sys.executable, str(hook_path)],
+            input="{}",
+            capture_output=True,
+            text=True,
+            env=skip_env,
+            timeout=5,
+        )
+        self.assertEqual(proc_skip.returncode, 0)
+        self.assertEqual(json.loads(proc_skip.stdout.strip()), {"decision": "allow"})
+
+    def test_hooks_json_shell_fast_passthrough_and_mode_gate(self) -> None:
+        import subprocess
+        from bot import AgyTelegramBot
+        from session_runtime import ChatConfig
+
+        hooks_path = Path(__file__).resolve().parent.parent / "hooks.json"
+        data = json.loads(hooks_path.read_text(encoding="utf-8"))
+        pre_rules = data["telegram-approval"]["PreToolUse"]
+        self.assertEqual(len(pre_rules), 2)
+        self.assertEqual(pre_rules[0]["matcher"], "run_command")
+        self.assertEqual(pre_rules[1]["matcher"], "write_file|edit_file")
+        run_cmd = pre_rules[0]["hooks"][0]["command"]
+        edit_cmd = pre_rules[1]["hooks"][0]["command"]
+        self.assertIn("AGY_TG_APPROVAL_URL", run_cmd)
+        self.assertIn("AGY_TG_APPROVAL_URL", edit_cmd)
+
+        # Outside bot (no AGY_TG_APPROVAL_URL), run_command returns "ask" while
+        # write_file|edit_file fallback returns "allow" without failing open.
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("AGY_TG_")
+        }
+        proc_run = subprocess.run(
+            ["/bin/sh", "-c", run_cmd],
+            input="{}",
+            capture_output=True,
+            text=True,
+            env=clean_env,
+            timeout=5,
+        )
+        self.assertEqual(proc_run.returncode, 0)
+        self.assertEqual(json.loads(proc_run.stdout.strip()), {"decision": "ask"})
+
+        proc_edit = subprocess.run(
+            ["/bin/sh", "-c", edit_cmd],
+            input="{}",
+            capture_output=True,
+            text=True,
+            env=clean_env,
+            timeout=5,
+        )
+        self.assertEqual(proc_edit.returncode, 0)
+        self.assertEqual(json.loads(proc_edit.stdout.strip()), {"decision": "allow"})
+
+        # Mode gate: only accept-edits / auto without skip_permissions enable approval.
+        self.assertTrue(
+            AgyTelegramBot.should_enable_approval(
+                ChatConfig(mode="accept-edits", skip_permissions=False)
+            )
+        )
+        self.assertTrue(
+            AgyTelegramBot.should_enable_approval(
+                ChatConfig(mode="auto", skip_permissions=False)
+            )
+        )
+        self.assertFalse(
+            AgyTelegramBot.should_enable_approval(
+                ChatConfig(mode="plan", skip_permissions=False)
+            )
+        )
+        self.assertFalse(
+            AgyTelegramBot.should_enable_approval(
+                ChatConfig(mode="accept-edits", skip_permissions=True)
+            )
+        )
+        self.assertFalse(
+            AgyTelegramBot.should_enable_approval(
+                ChatConfig(mode="unknown", skip_permissions=False)
+            )
+        )
+
+    def test_conversation_id_and_upload_filename_validation(self) -> None:
+        self.assertTrue(is_valid_conversation_id("24fd8873-2f37-495f-a8ee-0be84d76b2ac"))
+        self.assertTrue(is_valid_conversation_id("conv_01.test"))
+        self.assertFalse(is_valid_conversation_id("--dangerously-skip-permissions"))
+        self.assertFalse(is_valid_conversation_id("../etc/passwd"))
+        self.assertFalse(is_valid_conversation_id("a/b/c"))
+        self.assertFalse(is_valid_conversation_id("abc"))
+        self.assertFalse(is_valid_conversation_id("bad id with space"))
+
+        self.assertEqual(sanitize_upload_filename("../../etc/passwd"), "passwd")
+        self.assertEqual(sanitize_upload_filename("report\n\rbad:name?.pdf"), "report_bad_name_.pdf")
+        self.assertEqual(sanitize_upload_filename("", fallback="doc_9"), "doc_9")
+        long_name = ("a" * 200) + ".tar.gz"
+        cleaned_long = sanitize_upload_filename(long_name)
+        self.assertLessEqual(len(cleaned_long), 120)
+        self.assertTrue(cleaned_long.endswith(".gz"))
+
+    def test_passthrough_command_normalization(self) -> None:
+        self.assertEqual(normalize_passthrough_command("/learn"), ("/learn", None))
+        self.assertEqual(
+            normalize_passthrough_command("/learn@my_agy_bot 记住优先用中文"),
+            ("/learn 记住优先用中文", None),
+        )
+        self.assertEqual(
+            normalize_passthrough_command("/plan 先输出架构方案"),
+            ("/plan 先输出架构方案", None),
+        )
+        prompt, hint = normalize_passthrough_command("/exit")
+        self.assertIsNone(prompt)
+        self.assertIsNotNone(hint)
+        prompt2, hint2 = normalize_passthrough_command("/clear@my_agy_bot")
+        self.assertIsNone(prompt2)
+        self.assertIn("/new", hint2 or "")
+        prompt3, hint3 = normalize_passthrough_command("/logout")
+        self.assertIsNone(prompt3)
+        self.assertIsNotNone(hint3)
+
+if __name__ == "__main__":
+    unittest.main()

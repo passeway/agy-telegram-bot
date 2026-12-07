@@ -381,6 +381,10 @@ class TestModularProtectedFiles(unittest.TestCase):
                 "handlers/commands.py",
                 "handlers/messaging.py",
                 "services/session_service.py",
+                "telemetry/__init__.py",
+                "telemetry/command_guard.py",
+                "telemetry/cli_parsers.py",
+                "telemetry/session_reader.py",
                 "ui/cards.py",
                 "audit_log.py",
                 "diagnostics.py",
@@ -478,7 +482,7 @@ class TestModularProtectedFiles(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 app_dir = Path(tmp)
                 # Copy real .env.example semantics with blank AGY_AUDIT_LOG=
-                example_text = (Path(__file__).resolve().parent / ".env.example").read_text(
+                example_text = (Path(__file__).resolve().parent.parent / ".env.example").read_text(
                     encoding="utf-8"
                 )
                 env_text = (

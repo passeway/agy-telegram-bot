@@ -342,5 +342,56 @@ class TestEdgeCases:
             if tier_val:
                 assert tier_val in EFFORT_TIER_META
 
+
+class TestMarkdownChunkSplitting:
+    """Regression tests for fence-safe Markdown chunking and keeping short code blocks intact."""
+
+    def test_short_code_block_moves_intact_to_next_chunk(self):
+        from tg_markdown import split_markdown_chunks
+
+        intro = "A" * 180 + "\n" + "B" * 180
+        cmd_block = (
+            "```bash\n"
+            "cd /root/agy-telegram-bot\n"
+            "git add -A\n"
+            "git commit -m 'release'\n"
+            "git push origin main --tags\n"
+            "```"
+        )
+        text = f"{intro}\n\n{cmd_block}"
+        chunks = split_markdown_chunks(text, max_len=420)
+        assert len(chunks) == 2
+        assert "```bash" not in chunks[0]
+        assert chunks[1].strip() == cmd_block
+
+    def test_oversized_code_block_still_splits_with_balanced_fences(self):
+        from tg_markdown import split_markdown_chunks
+
+        body_lines = [f"echo line-{i:03d}" for i in range(40)]
+        text = "```bash\n" + "\n".join(body_lines) + "\n```"
+        chunks = split_markdown_chunks(text, max_len=200)
+        assert len(chunks) >= 3
+        for chunk in chunks:
+            assert chunk.startswith("```bash\n")
+            assert chunk.endswith("\n```")
+            assert chunk.count("```") == 2
+
+    def test_short_code_block_at_start_produces_no_empty_chunk(self):
+        from tg_markdown import split_markdown_chunks
+
+        cmd_block = "```bash\necho hello\necho world\n```"
+        tail = "\n" + ("X" * 200)
+        chunks = split_markdown_chunks(cmd_block + tail, max_len=150)
+        assert all(c.strip() for c in chunks)
+        assert chunks[0].strip() == cmd_block
+
+    def test_unclosed_fence_near_end_stays_balanced(self):
+        from tg_markdown import split_markdown_chunks
+
+        text = ("intro " * 40).strip() + "\n```python\nprint(1)\nprint(2)"
+        chunks = split_markdown_chunks(text, max_len=180)
+        assert chunks[-1].endswith("\n```")
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
