@@ -2060,9 +2060,10 @@ class TestBotHelpers(unittest.TestCase):
             ok_no_tg, _ = inspect_hook_health(hooks_file)
             self.assertFalse(ok_no_tg)
 
+            (app_dir / "approval_hook.py").write_text("# hook\n", encoding="utf-8")
             merge_hooks_json(
                 hooks_file,
-                python_bin=Path("/usr/bin/python3"),
+                python_bin=Path(sys.executable),
                 hook_script=app_dir / "approval_hook.py",
             )
             self.assertEqual(hooks_file.stat().st_mode & 0o777, 0o600)

@@ -12,9 +12,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from approval_hook import inspect_hook_health
+from audit_log import resolve_audit_log_path
 from session_runtime import load_dotenv, resolve_agy_bin
 
 CheckStatus = Literal["ok", "warn", "fail"]
+_AUDIT_PATH_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -243,26 +245,55 @@ def check_workdir(workdir: str | None = None) -> CheckResult:
     return CheckResult(name="workdir", status="ok", detail=str(target))
 
 
-def check_runtime_paths(app_dir: Path, audit_log_path: Path | None = None) -> CheckResult:
+def check_runtime_paths(
+    app_dir: Path,
+    audit_log_path: Path | None = None,
+    *,
+    audit_disabled: bool = False,
+) -> CheckResult:
     issues: list[str] = []
+    fix_cmds: list[str] = []
     uploads_dir = app_dir / "uploads"
     if uploads_dir.exists():
         ok_u, mode_u = _check_file_mode_private(uploads_dir)
         if not ok_u:
             issues.append(f"uploads/ {mode_u}")
+            fix_cmds.append(f"chmod 700 {uploads_dir}")
+
+    if audit_disabled:
+        if issues:
+            return CheckResult(
+                name="permissions",
+                status="warn",
+                detail=f"审批审计已关闭；且敏感路径权限偏宽: {', '.join(issues)}",
+                hint="; ".join(fix_cmds),
+            )
+        return CheckResult(
+            name="permissions",
+            status="warn",
+            detail="uploads/ 权限正常（审批审计已通过 AGY_AUDIT_LOG 显式关闭）",
+        )
+
     audit_path = audit_log_path or (app_dir / "approval_audit.jsonl")
-    if audit_path.is_file():
-        ok_a, mode_a = _check_file_mode_private(audit_path)
-        if not ok_a:
-            issues.append(f"{audit_path.name} {mode_a}")
+    for candidate in (audit_path, audit_path.with_name(audit_path.name + ".1")):
+        if candidate.is_file():
+            ok_a, mode_a = _check_file_mode_private(candidate)
+            if not ok_a:
+                issues.append(f"{candidate.name} {mode_a}")
+                fix_cmds.append(f"chmod 600 {candidate}")
+
     if issues:
         return CheckResult(
             name="permissions",
             status="warn",
             detail=f"敏感运行路径权限偏宽: {', '.join(issues)}",
-            hint=f"建议收紧: chmod 700 {uploads_dir}; chmod 600 {audit_path}",
+            hint=f"建议收紧: {'; '.join(fix_cmds)}",
         )
-    return CheckResult(name="permissions", status="ok", detail="uploads/ 与审计日志权限正常")
+    return CheckResult(
+        name="permissions",
+        status="ok",
+        detail=f"uploads/ 与审计日志权限正常 ({audit_path})",
+    )
 
 
 def run_startup_diagnostics(
@@ -273,14 +304,29 @@ def run_startup_diagnostics(
     state_file: Path | None = None,
     env_file: Path | None = None,
     workdir: str | None = None,
-    audit_log_path: Path | None = None,
+    audit_log_path: Path | None | object = _AUDIT_PATH_UNSET,
     check_cli: bool = True,
     load_env_for_defaults: bool = False,
 ) -> list[CheckResult]:
     """Run all local health checks without reading any ~/.gemini credentials/tokens."""
     resolved_env = env_file or (app_dir / ".env")
+    env_kv: dict[str, str] = {}
     if load_env_for_defaults and resolved_env.is_file():
-        load_dotenv(resolved_env, override=False)
+        try:
+            env_kv = _parse_env_keys(resolved_env)
+        except OSError:
+            env_kv = {}
+
+    if agy_bin is None and load_env_for_defaults and not os.environ.get("AGY_BIN"):
+        agy_bin = env_kv.get("AGY_BIN") or None
+    if workdir is None and load_env_for_defaults and not os.environ.get("AGY_WORKDIR"):
+        workdir = env_kv.get("AGY_WORKDIR") or None
+
+    if audit_log_path is _AUDIT_PATH_UNSET:
+        resolved_audit = resolve_audit_log_path(app_dir, env_file=resolved_env)
+    else:
+        resolved_audit = audit_log_path  # type: ignore[assignment]
+    audit_disabled = resolved_audit is None
 
     resolved_state = state_file or (app_dir / "state.json")
     checks = [
@@ -291,7 +337,13 @@ def run_startup_diagnostics(
     if check_cli:
         checks.append(check_agy_cli(agy_bin=agy_bin))
     checks.append(check_workdir(workdir=workdir))
-    checks.append(check_runtime_paths(app_dir, audit_log_path=audit_log_path))
+    checks.append(
+        check_runtime_paths(
+            app_dir,
+            audit_log_path=resolved_audit,
+            audit_disabled=audit_disabled,
+        )
+    )
     return checks
 
 

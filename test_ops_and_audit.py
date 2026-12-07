@@ -16,12 +16,17 @@ from unittest.mock import AsyncMock
 
 import agy_tg
 from approval_bridge import ApprovalBridge
-from approval_hook import is_protected_file_target, merge_hooks_json
+from approval_hook import (
+    inspect_hook_health,
+    is_protected_file_target,
+    merge_hooks_json,
+)
 from audit_log import (
     ApprovalAuditLog,
     count_audit_entries,
     format_audit_entries_cli,
     read_recent_audit_entries,
+    resolve_audit_log_path,
 )
 from bot import AgyTelegramBot
 from diagnostics import (
@@ -347,6 +352,26 @@ class TestDiagnosticsAndCLI(unittest.TestCase):
 
 
 class TestModularProtectedFiles(unittest.TestCase):
+    def setUp(self) -> None:
+        import bot as bot_mod
+
+        self._iso_tmp = tempfile.TemporaryDirectory()
+        iso_dir = Path(self._iso_tmp.name)
+        self._orig_state_file = bot_mod.STATE_FILE
+        self._orig_audit_file = bot_mod.AUDIT_LOG_FILE
+        self._orig_restart_marker = bot_mod.RESTART_MARKER
+        bot_mod.STATE_FILE = iso_dir / "state.json"
+        bot_mod.AUDIT_LOG_FILE = iso_dir / "approval_audit.jsonl"
+        bot_mod.RESTART_MARKER = iso_dir / ".restart_notify.json"
+
+    def tearDown(self) -> None:
+        import bot as bot_mod
+
+        bot_mod.STATE_FILE = self._orig_state_file
+        bot_mod.AUDIT_LOG_FILE = self._orig_audit_file
+        bot_mod.RESTART_MARKER = self._orig_restart_marker
+        self._iso_tmp.cleanup()
+
     def test_protected_file_guard_covers_new_packages_and_audit_log(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             app_dir = Path(tmp)
@@ -375,6 +400,233 @@ class TestModularProtectedFiles(unittest.TestCase):
             self.assertFalse(
                 is_protected_file_target({"Path": str(normal_file)}, cwd=tmp, app_dir=app_dir)
             )
+
+    def test_protected_file_guard_covers_custom_audit_log_path_and_siblings(self) -> None:
+        old_env = os.environ.pop("AGY_AUDIT_LOG", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                app_dir = Path(tmp) / "app"
+                ext_dir = Path(tmp) / "audit_store"
+                app_dir.mkdir()
+                ext_dir.mkdir()
+                custom_audit = ext_dir / "custom_audit.log"
+                (app_dir / ".env").write_text(
+                    f"AGY_AUDIT_LOG={custom_audit}\n",
+                    encoding="utf-8",
+                )
+                for candidate in (
+                    custom_audit,
+                    custom_audit.with_name(custom_audit.name + ".1"),
+                    custom_audit.with_name(custom_audit.name + ".lock"),
+                ):
+                    candidate.write_text("", encoding="utf-8")
+                    self.assertTrue(
+                        is_protected_file_target(
+                            {"Path": str(candidate)}, cwd=tmp, app_dir=app_dir
+                        ),
+                        f"Expected custom audit file protected: {candidate}",
+                    )
+        finally:
+            if old_env is not None:
+                os.environ["AGY_AUDIT_LOG"] = old_env
+
+    def test_hook_health_rejects_missing_edit_file_or_broken_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            hooks_file = app_dir / "hooks.json"
+            fake_py = app_dir / "python3"
+            fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_py, 0o755)
+            fake_hook = app_dir / "approval_hook.py"
+            fake_hook.write_text("# hook\n", encoding="utf-8")
+
+            # Valid baseline
+            merge_hooks_json(hooks_file, fake_py, fake_hook)
+            ok, detail = inspect_hook_health(hooks_file)
+            self.assertTrue(ok, msg=detail)
+
+            # Missing edit_file matcher -> fail
+            data = json.loads(hooks_file.read_text(encoding="utf-8"))
+            data["telegram-approval"]["PreToolUse"][1]["matcher"] = "write_file"
+            hooks_file.write_text(json.dumps(data), encoding="utf-8")
+            ok_no_edit, detail_no_edit = inspect_hook_health(hooks_file)
+            self.assertFalse(ok_no_edit)
+            self.assertIn("edit_file", detail_no_edit)
+
+            # Non-existent Python binary -> fail
+            merge_hooks_json(hooks_file, app_dir / "missing_python", fake_hook)
+            ok_bad_py, detail_bad_py = inspect_hook_health(hooks_file)
+            self.assertFalse(ok_bad_py)
+            self.assertIn("missing_python", detail_bad_py)
+
+            # Non-existent approval_hook.py -> fail
+            fake_hook.unlink()
+            merge_hooks_json(hooks_file, fake_py, fake_hook)
+            ok_bad_script, detail_bad_script = inspect_hook_health(hooks_file)
+            self.assertFalse(ok_bad_script)
+            self.assertIn("approval_hook.py", detail_bad_script)
+
+    def test_blank_audit_env_uses_default_path_matching_env_example(self) -> None:
+        import bot as bot_mod
+
+        old_audit = os.environ.get("AGY_AUDIT_LOG")
+        old_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        old_users = os.environ.get("ALLOWED_USER_IDS")
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                app_dir = Path(tmp)
+                # Copy real .env.example semantics with blank AGY_AUDIT_LOG=
+                example_text = (Path(__file__).resolve().parent / ".env.example").read_text(
+                    encoding="utf-8"
+                )
+                env_text = (
+                    example_text.replace("TELEGRAM_BOT_TOKEN=", "TELEGRAM_BOT_TOKEN=123:TEST", 1)
+                    .replace("ALLOWED_USER_IDS=", "ALLOWED_USER_IDS=42", 1)
+                )
+                env_file = app_dir / ".env"
+                env_file.write_text(env_text, encoding="utf-8")
+
+                os.environ.pop("AGY_AUDIT_LOG", None)
+                resolved = resolve_audit_log_path(app_dir, env_file=env_file)
+                self.assertEqual(resolved, app_dir / "approval_audit.jsonl")
+
+                # Explicit blank env var still uses default
+                os.environ["AGY_AUDIT_LOG"] = ""
+                os.environ["TELEGRAM_BOT_TOKEN"] = "123:TEST"
+                os.environ["ALLOWED_USER_IDS"] = "42"
+                bot = AgyTelegramBot()
+                self.assertEqual(bot.audit_log_path, bot_mod.AUDIT_LOG_FILE)
+                self.assertIsNotNone(bot.approval_bridge.audit_log)
+
+                # Explicit disable keywords disable audit
+                for disable_val in ("off", "NONE", "false", "0"):
+                    self.assertIsNone(
+                        resolve_audit_log_path(app_dir, raw_value=disable_val)
+                    )
+        finally:
+            if old_audit is None:
+                os.environ.pop("AGY_AUDIT_LOG", None)
+            else:
+                os.environ["AGY_AUDIT_LOG"] = old_audit
+            if old_token is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = old_token
+            if old_users is None:
+                os.environ.pop("ALLOWED_USER_IDS", None)
+            else:
+                os.environ["ALLOWED_USER_IDS"] = old_users
+
+    def test_rotated_audit_entries_included_in_read_and_count(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audit_path = Path(tmp) / "approval_audit.jsonl"
+            log = ApprovalAuditLog(audit_path, max_bytes=64 * 1024)
+            pad = "p" * 1400
+            for i in range(60):
+                log.record(
+                    chat_id=42,
+                    actor_id=42,
+                    decision="allow",
+                    action="once",
+                    tool_name="run_command",
+                    target=f"cmd-{i:02d} {pad}",
+                )
+            self.assertTrue(audit_path.with_name("approval_audit.jsonl.1").is_file())
+            total, latest = count_audit_entries(audit_path)
+            self.assertEqual(total, 60)
+            self.assertIsNotNone(latest)
+
+            all_entries = read_recent_audit_entries(audit_path, limit=100)
+            self.assertEqual(len(all_entries), 60)
+            self.assertTrue(all_entries[0]["target"].startswith("cmd-00 "))
+            self.assertTrue(all_entries[-1]["target"].startswith("cmd-59 "))
+
+            recent_25 = read_recent_audit_entries(audit_path, limit=25)
+            self.assertEqual(len(recent_25), 25)
+            self.assertTrue(recent_25[0]["target"].startswith("cmd-35 "))
+            self.assertTrue(recent_25[-1]["target"].startswith("cmd-59 "))
+
+    def test_cli_reads_custom_audit_path_and_disabled_state_from_dotenv(self) -> None:
+        old_audit = os.environ.pop("AGY_AUDIT_LOG", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                app_dir = Path(tmp) / "app"
+                app_dir.mkdir()
+                custom_audit = Path(tmp) / "ext" / "my_audit.jsonl"
+                env_file = app_dir / ".env"
+                env_file.write_text(
+                    "TELEGRAM_BOT_TOKEN=123:abc\n"
+                    "ALLOWED_USER_IDS=42\n"
+                    f"AGY_AUDIT_LOG={custom_audit}\n",
+                    encoding="utf-8",
+                )
+                os.chmod(env_file, 0o600)
+                ApprovalAuditLog(custom_audit).record(
+                    chat_id=42,
+                    actor_id=42,
+                    decision="allow",
+                    action="once",
+                    tool_name="run_command",
+                    target="ls -la",
+                )
+
+                # CLI status & audit find record from .env custom path without shell env
+                buf_st = io.StringIO()
+                with contextlib.redirect_stdout(buf_st):
+                    rc_st = agy_tg.main(["--app-dir", str(app_dir), "status", "--json"])
+                self.assertEqual(rc_st, 0)
+                st_data = json.loads(buf_st.getvalue())
+                self.assertTrue(st_data["audit"]["enabled"])
+                self.assertEqual(st_data["audit"]["count"], 1)
+                self.assertEqual(Path(st_data["audit"]["path"]), custom_audit.resolve())
+
+                buf_aud = io.StringIO()
+                with contextlib.redirect_stdout(buf_aud):
+                    rc_aud = agy_tg.main(["--app-dir", str(app_dir), "audit", "--json"])
+                self.assertEqual(rc_aud, 0)
+                aud_data = json.loads(buf_aud.getvalue())
+                self.assertEqual(len(aud_data), 1)
+                self.assertEqual(aud_data[0]["target"], "ls -la")
+
+                # Doctor inspects custom audit file permissions (0644 -> warn)
+                os.chmod(custom_audit, 0o644)
+                buf_doc = io.StringIO()
+                with contextlib.redirect_stdout(buf_doc):
+                    agy_tg.main(["--app-dir", str(app_dir), "doctor", "--no-cli", "--json"])
+                doc_data = json.loads(buf_doc.getvalue())
+                perm_check = next(c for c in doc_data["checks"] if c["name"] == "permissions")
+                self.assertEqual(perm_check["status"], "warn")
+                self.assertIn("my_audit.jsonl", perm_check["detail"])
+
+                # Disabled audit state clearly surfaced in status, audit, and doctor
+                env_file.write_text(
+                    "TELEGRAM_BOT_TOKEN=123:abc\n"
+                    "ALLOWED_USER_IDS=42\n"
+                    "AGY_AUDIT_LOG=off\n",
+                    encoding="utf-8",
+                )
+                os.chmod(env_file, 0o600)
+
+                buf_st_off = io.StringIO()
+                with contextlib.redirect_stdout(buf_st_off):
+                    agy_tg.main(["--app-dir", str(app_dir), "status"])
+                self.assertIn("已关闭", buf_st_off.getvalue())
+
+                buf_aud_off = io.StringIO()
+                with contextlib.redirect_stdout(buf_aud_off):
+                    agy_tg.main(["--app-dir", str(app_dir), "audit"])
+                self.assertIn("已关闭", buf_aud_off.getvalue())
+
+                buf_doc_off = io.StringIO()
+                with contextlib.redirect_stdout(buf_doc_off):
+                    agy_tg.main(["--app-dir", str(app_dir), "doctor", "--no-cli", "--json"])
+                doc_off = json.loads(buf_doc_off.getvalue())
+                perm_off = next(c for c in doc_off["checks"] if c["name"] == "permissions")
+                self.assertEqual(perm_off["status"], "warn")
+                self.assertIn("显式关闭", perm_off["detail"])
+        finally:
+            if old_audit is not None:
+                os.environ["AGY_AUDIT_LOG"] = old_audit
 
 
 if __name__ == "__main__":

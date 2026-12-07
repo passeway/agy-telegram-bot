@@ -6,6 +6,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +15,87 @@ from typing import Any
 logger = logging.getLogger("agy-telegram-bot")
 
 DEFAULT_MAX_AUDIT_BYTES = 2 * 1024 * 1024  # 2 MiB rotation threshold for small VPS
+AUDIT_DISABLE_VALUES: frozenset[str] = frozenset({"off", "none", "false", "0"})
+
+
+def _read_key_from_dotenv(env_path: Path, target_key: str) -> str | None:
+    """Read a single key from a .env file without mutating os.environ."""
+    if not env_path.is_file():
+        return None
+    try:
+        lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    found: str | None = None
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export ") :].strip()
+        if key != target_key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        else:
+            comment_match = re.search(r"\s+#", value)
+            if comment_match:
+                value = value[: comment_match.start()].rstrip()
+        found = value
+    return found
+
+
+def resolve_audit_log_path(
+    app_dir: Path,
+    *,
+    default_path: Path | None = None,
+    raw_value: str | None = None,
+    env_file: Path | None = None,
+) -> Path | None:
+    """Resolve AGY_AUDIT_LOG consistently for bot, diagnostics, and CLI.
+
+    - Unset or blank (`AGY_AUDIT_LOG=`) -> default_path (or app_dir / 'approval_audit.jsonl')
+    - Explicit disable (`off` / `none` / `false` / `0`) -> None
+    - Custom path -> expanded/resolved Path (relative paths anchored at app_dir)
+    """
+    fallback = default_path if default_path is not None else (app_dir / "approval_audit.jsonl")
+    if raw_value is not None:
+        raw: str | None = raw_value
+    elif "AGY_AUDIT_LOG" in os.environ:
+        raw = os.environ["AGY_AUDIT_LOG"]
+    elif env_file is not None:
+        raw = _read_key_from_dotenv(env_file, "AGY_AUDIT_LOG")
+    else:
+        raw = None
+
+    if raw is None:
+        return fallback
+    val = raw.strip()
+    if not val:
+        return fallback
+    if val.lower() in AUDIT_DISABLE_VALUES:
+        return None
+    candidate = Path(val).expanduser()
+    if not candidate.is_absolute():
+        candidate = app_dir / candidate
+    try:
+        return candidate.resolve()
+    except OSError:
+        return candidate
+
+
+def _iter_audit_files(path: Path) -> list[Path]:
+    """Return existing audit log files from oldest (.1 backup) to newest (active)."""
+    files: list[Path] = []
+    backup = path.with_name(path.name + ".1")
+    if backup.is_file():
+        files.append(backup)
+    if path.is_file():
+        files.append(path)
+    return files
 
 
 class ApprovalAuditLog:
@@ -97,56 +179,60 @@ def read_recent_audit_entries(
     limit: int = 20,
     decision_filter: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Read up to `limit` most recent audit entries (newest last)."""
-    if not path.is_file():
+    """Read up to `limit` most recent audit entries across rotated `.1` and active files."""
+    files = _iter_audit_files(path)
+    if not files:
         return []
     entries: list[dict[str, Any]] = []
-    try:
-        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
     norm_filter = (decision_filter or "").strip().lower()
-    for line in raw_lines:
-        line = line.strip()
-        if not line:
-            continue
+    for fpath in files:
         try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
+            raw_lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
             continue
-        if not isinstance(obj, dict):
-            continue
-        if norm_filter and str(obj.get("decision", "")).lower() != norm_filter:
-            continue
-        entries.append(obj)
+        for line in raw_lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if norm_filter and str(obj.get("decision", "")).lower() != norm_filter:
+                continue
+            entries.append(obj)
     if limit > 0 and len(entries) > limit:
         entries = entries[-limit:]
     return entries
 
 
 def count_audit_entries(path: Path) -> tuple[int, str | None]:
-    """Return (total_entries, latest_timestamp) without loading large payloads into memory."""
-    if not path.is_file():
+    """Return (total_entries, latest_timestamp) across rotated `.1` and active files."""
+    files = _iter_audit_files(path)
+    if not files:
         return 0, None
     total = 0
     latest_ts: str | None = None
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for raw in f:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(obj, dict):
-                    total += 1
-                    ts = obj.get("ts")
-                    if isinstance(ts, str) and ts:
-                        latest_ts = ts
-    except OSError:
-        return 0, None
+    for fpath in files:
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(obj, dict):
+                        total += 1
+                        ts = obj.get("ts")
+                        if isinstance(ts, str) and ts:
+                            latest_ts = ts
+        except OSError:
+            continue
     return total, latest_ts
 
 

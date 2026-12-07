@@ -20,6 +20,7 @@ from audit_log import (  # noqa: E402
     count_audit_entries,
     format_audit_entries_cli,
     read_recent_audit_entries,
+    resolve_audit_log_path,
 )
 from diagnostics import (  # noqa: E402
     format_diagnostics_cli,
@@ -113,6 +114,10 @@ def _format_bytes_human(num_bytes: int | None) -> str:
     return f"{mib:.1f} MiB"
 
 
+def _resolve_audit_path(app_dir: Path) -> Path | None:
+    return resolve_audit_log_path(app_dir, env_file=app_dir / ".env")
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     app_dir = Path(args.app_dir).resolve()
     audit_path = _resolve_audit_path(app_dir)
@@ -139,27 +144,24 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 1 if fail > 0 else 0
 
 
-def _resolve_audit_path(app_dir: Path) -> Path:
-    env_override = os.environ.get("AGY_AUDIT_LOG", "").strip()
-    if env_override:
-        return Path(env_override)
-    return app_dir / "approval_audit.jsonl"
-
-
 def cmd_status(args: argparse.Namespace) -> int:
     app_dir = Path(args.app_dir).resolve()
     state_file = app_dir / "state.json"
     audit_path = _resolve_audit_path(app_dir)
     svc = _query_systemd_status(args.service)
     sessions = _read_sessions_summary(state_file)
-    audit_total, audit_latest = count_audit_entries(audit_path)
+    if audit_path is None:
+        audit_total, audit_latest = 0, None
+    else:
+        audit_total, audit_latest = count_audit_entries(audit_path)
 
     payload = {
         "app_dir": str(app_dir),
         "service": svc,
         "sessions": sessions,
         "audit": {
-            "path": str(audit_path),
+            "enabled": audit_path is not None,
+            "path": str(audit_path) if audit_path is not None else None,
             "count": audit_total,
             "latest_ts": audit_latest,
         },
@@ -178,10 +180,16 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         lines.append(f"服务状态 : 不可查询 ({svc.get('detail')})")
 
-    lines.append(
-        f"审批审计 : {audit_total} 条"
-        + (f"（最近 {audit_latest}）" if audit_latest else "")
-    )
+    if audit_path is None:
+        lines.append("审批审计 : 已关闭（AGY_AUDIT_LOG 已禁用）")
+    else:
+        default_audit = (app_dir / "approval_audit.jsonl").resolve()
+        path_note = f" [{audit_path}]" if audit_path.resolve() != default_audit else ""
+        lines.append(
+            f"审批审计 : {audit_total} 条"
+            + (f"（最近 {audit_latest}）" if audit_latest else "")
+            + path_note
+        )
     lines.append(f"活跃配置 : {len(sessions)} 个会话 ({state_file.name})")
     for s in sessions:
         conv = s["conversation_id"] or "(新会话)"
@@ -218,6 +226,12 @@ def cmd_logs(args: argparse.Namespace) -> int:
 def cmd_audit(args: argparse.Namespace) -> int:
     app_dir = Path(args.app_dir).resolve()
     audit_path = _resolve_audit_path(app_dir)
+    if audit_path is None:
+        if args.json:
+            print("[]")
+        else:
+            print("审批审计已关闭（AGY_AUDIT_LOG 已禁用）。")
+        return 0
     entries = read_recent_audit_entries(
         audit_path,
         limit=max(1, args.lines),

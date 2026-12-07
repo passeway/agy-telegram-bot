@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import sys
 import urllib.error
 import urllib.request
@@ -39,6 +41,78 @@ PROTECTED_BOT_FILENAMES = frozenset(
 PROTECTED_BOT_SUFFIXES = frozenset(
     {".py", ".pyw", ".pyc", ".pyo", ".pyd", ".so", ".pth", ".sh"}
 )
+_AUDIT_DISABLE_VALUES = frozenset({"off", "none", "false", "0"})
+_EXEC_HOOK_RE = re.compile(
+    r"\bexec\s+(?P<py>\"[^\"]+\"|'[^']+'|[^\s;]+)\s+(?P<script>\"[^\"]+\"|'[^']+'|[^\s;]+)"
+)
+
+
+def _strip_shell_quotes(token: str) -> str:
+    val = token.strip().rstrip(";")
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        return val[1:-1]
+    return val
+
+
+def _read_env_value_from_file(env_path: Path, target_key: str) -> str | None:
+    """Read a single key from .env without mutating os.environ (stdlib-only)."""
+    if not env_path.is_file():
+        return None
+    try:
+        lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    found: str | None = None
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export ") :].strip()
+        if key != target_key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        else:
+            comment_match = re.search(r"\s+#", value)
+            if comment_match:
+                value = value[: comment_match.start()].rstrip()
+        found = value
+    return found
+
+
+def _resolve_protected_audit_paths(app_dir: Path) -> list[Path]:
+    """Return resolved paths for active audit log, its .1 backup, and .lock file."""
+    raw = os.environ.get("AGY_AUDIT_LOG")
+    if raw is None:
+        raw = _read_env_value_from_file(app_dir / ".env", "AGY_AUDIT_LOG")
+    if raw is not None:
+        val = raw.strip()
+        if val.lower() in _AUDIT_DISABLE_VALUES:
+            return []
+        if val:
+            candidate = Path(val).expanduser()
+            if not candidate.is_absolute():
+                candidate = app_dir / candidate
+        else:
+            candidate = app_dir / "approval_audit.jsonl"
+    else:
+        candidate = app_dir / "approval_audit.jsonl"
+
+    paths: list[Path] = []
+    for p in (
+        candidate,
+        candidate.with_name(candidate.name + ".1"),
+        candidate.with_name(candidate.name + ".lock"),
+    ):
+        try:
+            paths.append(p.resolve())
+        except OSError:
+            paths.append(p)
+    return paths
 
 
 def emit(payload: dict[str, Any]) -> None:
@@ -83,6 +157,9 @@ def is_protected_file_target(
         sub_dir = protected_dir / subdir_name
         if resolved == sub_dir or sub_dir in resolved.parents:
             return True
+
+    if resolved in _resolve_protected_audit_paths(protected_dir):
+        return True
 
     if resolved.parent == protected_dir:
         if (
@@ -166,8 +243,34 @@ def merge_hooks_json(
     tmp_path.replace(hooks_path)
 
 
+def _validate_hook_command_paths(cmd: str) -> tuple[bool, str]:
+    """Verify every `exec <python> <approval_hook.py>` in a hook command points to valid files."""
+    matches = list(_EXEC_HOOK_RE.finditer(cmd))
+    if not matches:
+        return False, "钩子命令缺少有效的 exec <python> <approval_hook.py> 调用"
+    saw_hook = False
+    for match in matches:
+        py_raw = _strip_shell_quotes(match.group("py"))
+        script_raw = _strip_shell_quotes(match.group("script"))
+        script_path = Path(script_raw).expanduser()
+        if script_path.name != "approval_hook.py":
+            continue
+        saw_hook = True
+        py_path = Path(py_raw).expanduser()
+        if py_path.is_absolute():
+            if not (py_path.is_file() and os.access(py_path, os.X_OK)):
+                return False, f"钩子 Python 不可执行或不存在: {py_raw}"
+        elif not shutil.which(py_raw):
+            return False, f"钩子 Python 不在 PATH 中: {py_raw}"
+        if not script_path.is_file():
+            return False, f"钩子脚本不存在: {script_raw}"
+    if not saw_hook:
+        return False, "钩子命令未指向 approval_hook.py"
+    return True, ""
+
+
 def inspect_hook_health(hooks_path: Path | None = None) -> tuple[bool, str]:
-    """Read-only check verifying `telegram-approval` is installed and up to date in `hooks.json`."""
+    """Read-only check verifying `telegram-approval` is installed, complete, and executable."""
     target = (
         hooks_path
         if hooks_path is not None
@@ -191,22 +294,50 @@ def inspect_hook_health(hooks_path: Path | None = None) -> tuple[bool, str]:
         return False, "telegram-approval 缺少 PreToolUse 规则"
 
     has_run_rule = False
-    has_separate_edit_rule = False
+    has_write_file_rule = False
+    has_edit_file_rule = False
+    path_errors: list[str] = []
+
     for entry in pre_list:
         if not isinstance(entry, dict):
             continue
-        matcher = str(entry.get("matcher") or "")
+        matcher = str(entry.get("matcher") or "").strip()
+        tokens = {part.strip() for part in matcher.split("|") if part.strip()}
         hooks = entry.get("hooks") if isinstance(entry.get("hooks"), list) else []
         cmd = str(hooks[0].get("command") or "") if (hooks and isinstance(hooks[0], dict)) else ""
         if "approval_hook.py" not in cmd:
             continue
-        if matcher == "run_command" and '"decision":"ask"' in cmd:
-            has_run_rule = True
-        elif "write_file" in matcher and "run_command" not in matcher:
-            has_separate_edit_rule = True
 
-    if not has_run_rule or not has_separate_edit_rule:
-        return False, "钩子规则为旧版，建议在终端运行 approval_hook.py --install 升级"
+        if tokens == {"run_command"} and '"decision":"ask"' in cmd:
+            ok_paths, err = _validate_hook_command_paths(cmd)
+            if not ok_paths:
+                path_errors.append(f"run_command 规则异常: {err}")
+            else:
+                has_run_rule = True
+        elif "run_command" not in tokens and ({"write_file", "edit_file"} & tokens):
+            ok_paths, err = _validate_hook_command_paths(cmd)
+            if not ok_paths:
+                path_errors.append(f"文件保护规则异常: {err}")
+            else:
+                if "write_file" in tokens:
+                    has_write_file_rule = True
+                if "edit_file" in tokens:
+                    has_edit_file_rule = True
+
+    if path_errors:
+        return False, "；".join(path_errors)
+    if not has_run_rule:
+        return False, "缺少有效的 run_command 审批钩子规则，请运行 approval_hook.py --install 修复"
+    missing_file_tools: list[str] = []
+    if not has_write_file_rule:
+        missing_file_tools.append("write_file")
+    if not has_edit_file_rule:
+        missing_file_tools.append("edit_file")
+    if missing_file_tools:
+        return (
+            False,
+            f"文件保护钩子缺少 {'/'.join(missing_file_tools)} 匹配规则，请运行 approval_hook.py --install 升级",
+        )
     return True, "正常"
 
 

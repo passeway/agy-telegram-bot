@@ -66,6 +66,7 @@ from agy_telemetry import (
 )
 from approval_bridge import ApprovalBridge
 from approval_hook import inspect_hook_health
+from audit_log import resolve_audit_log_path
 from diagnostics import (
     CheckResult,
     run_startup_diagnostics,
@@ -135,13 +136,11 @@ logger = logging.getLogger("agy-telegram-bot")
 
 
 def _resolve_audit_log_path() -> Path | None:
-    raw = os.environ.get("AGY_AUDIT_LOG")
-    if raw is None:
-        return AUDIT_LOG_FILE
-    val = raw.strip()
-    if not val or val.lower() in ("off", "none", "false", "0"):
-        return None
-    return Path(val).expanduser()
+    return resolve_audit_log_path(
+        BASE_DIR,
+        default_path=AUDIT_LOG_FILE,
+        env_file=BASE_DIR / ".env",
+    )
 
 
 class AgyTelegramBot(
