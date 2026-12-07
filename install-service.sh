@@ -32,7 +32,18 @@ chmod 750 "${APP_DIR}"
 chmod 600 "${ENV_FILE}"
 mkdir -p "${APP_DIR}/uploads"
 chmod 700 "${APP_DIR}/uploads"
-chmod -R go-w "${APP_DIR}/.venv" "${APP_DIR}/.git" "${APP_DIR}/__pycache__" 2>/dev/null || true
+chmod -R go-w "${APP_DIR}/.venv" "${APP_DIR}/.git" "${APP_DIR}/__pycache__" "${APP_DIR}/handlers" "${APP_DIR}/services" "${APP_DIR}/ui" 2>/dev/null || true
+
+# Install lightweight operations CLI wrapper (`agy-tg`) into ~/.local/bin
+LOCAL_BIN_DIR="${RUN_HOME}/.local/bin"
+mkdir -p "${LOCAL_BIN_DIR}"
+chmod +x "${APP_DIR}/agy_tg.py"
+cat > "${LOCAL_BIN_DIR}/agy-tg" <<CLI_EOF
+#!/usr/bin/env bash
+exec "${PYTHON_BIN}" "${APP_DIR}/agy_tg.py" "\$@"
+CLI_EOF
+chmod 755 "${LOCAL_BIN_DIR}/agy-tg"
+chown "${RUN_USER}:${RUN_USER}" "${LOCAL_BIN_DIR}/agy-tg" 2>/dev/null || true
 
 HOOKS_DIR="${RUN_HOME}/.gemini/config"
 HOOKS_FILE="${HOOKS_DIR}/hooks.json"
@@ -112,3 +123,4 @@ systemctl daemon-reload
 systemctl enable "${SERVICE_NAME}"
 systemctl restart "${SERVICE_NAME}"
 systemctl status "${SERVICE_NAME}" --no-pager
+"${PYTHON_BIN}" "${APP_DIR}/agy_tg.py" doctor || true

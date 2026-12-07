@@ -31,7 +31,7 @@ jobs:
       - name: Validate shell script & Python syntax
         run: |
           bash -n install-service.sh
-          python -m py_compile bot.py approval_bridge.py session_runtime.py agy_telemetry.py stream_parser.py tg_markdown.py approval_hook.py
+          python -m py_compile bot.py approval_bridge.py session_runtime.py agy_telemetry.py stream_parser.py tg_markdown.py approval_hook.py audit_log.py diagnostics.py agy_tg.py services/__init__.py services/session_service.py ui/__init__.py ui/cards.py handlers/__init__.py handlers/commands.py handlers/messaging.py
 
       - name: Run unit tests
-        run: pytest test_core_parsers.py test_parser.py -v
+        run: pytest test_core_parsers.py test_parser.py test_ops_and_audit.py -v

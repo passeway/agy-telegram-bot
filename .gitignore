@@ -7,4 +7,5 @@ state.json
 state.tmp
 *.lock
 .restart_notify.json
+approval_audit.jsonl*
 uploads/

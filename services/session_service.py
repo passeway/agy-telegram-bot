@@ -1,0 +1,373 @@
+"""Persistent agy session lifecycle and CLI telemetry queries (`SessionServiceMixin`)."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+import time
+from contextlib import suppress
+from pathlib import Path
+from typing import Any
+
+from agy_telemetry import (
+    ChatConfig,
+    CreditsInfo,
+    _h,
+    format_agy_usage_output,
+    has_explicit_effort_suffix,
+    parse_agy_credits_output,
+    parse_agy_models_output,
+)
+from session_runtime import PersistentSession
+
+logger = logging.getLogger("agy-telegram-bot")
+
+_BOT_PRIVATE_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "TELEGRAM_BOT_TOKEN",
+        "ALLOWED_USER_IDS",
+        "TELEGRAM_PROXY",
+        "ALLOW_UNSAFE_MODE",
+        "AGY_SKIP_PERMISSIONS",
+        "AGY_AUDIT_LOG",
+        "AGY_TG_HOT_RESTART",
+        "AGY_TG_PREV_ALLOW_UNSAFE",
+    }
+)
+
+
+class SessionServiceMixin:
+    """Session process management, prewarming, hibernation, and agy subcommand telemetry."""
+
+    def build_agy_cmd(
+        self: Any, cfg: ChatConfig, extra_dirs: list[str] | None = None
+    ) -> list[str]:
+        upload_dir_str = str(self._get_upload_dir())
+        cmd = [
+            self.agy_bin,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--add-dir",
+            upload_dir_str,
+        ]
+        if cfg.conversation_id:
+            cmd.extend(["-r", cfg.conversation_id])
+        for directory in extra_dirs or []:
+            if directory != upload_dir_str:
+                cmd.extend(["--add-dir", directory])
+        if cfg.model:
+            cmd.extend(["--model", cfg.model])
+        active_effort = cfg.effort or self.effort
+        if active_effort and not has_explicit_effort_suffix(cfg.model):
+            cmd.extend(["--effort", active_effort])
+        if cfg.sandbox:
+            cmd.append("--sandbox")
+        if cfg.skip_permissions:
+            cmd.append("--dangerously-skip-permissions")
+        elif cfg.mode:
+            cmd.extend(["--mode", cfg.mode])
+        if self.print_timeout and self.print_timeout != "0":
+            cmd.extend(["--print-timeout", self.print_timeout])
+        return cmd
+
+    @staticmethod
+    def should_enable_approval(cfg: ChatConfig) -> bool:
+        """Enable Telegram PreToolUse approval only for accept-edits/auto modes."""
+        return not cfg.skip_permissions and cfg.mode in ("accept-edits", "auto")
+
+    @staticmethod
+    def _build_child_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+        """Return a sanitized environment for agy child processes without Bot tokens/secrets."""
+        src = base_env if base_env is not None else dict(os.environ)
+        return {
+            k: v
+            for k, v in src.items()
+            if k not in _BOT_PRIVATE_ENV_KEYS and not k.startswith("AGY_TG_")
+        }
+
+    async def _start_session(
+        self: Any, chat_id: int, cfg: ChatConfig
+    ) -> PersistentSession:
+        workdir = cfg.workdir if Path(cfg.workdir).is_dir() else str(Path.home())
+        cmd = self.build_agy_cmd(cfg)
+        env = self._build_child_env()
+        if cfg.skip_permissions:
+            env["AGY_TG_SKIP_PERMS"] = "1"
+        self.approval_bridge.inject_env(
+            env,
+            chat_id=chat_id,
+            enabled=self.should_enable_approval(cfg),
+        )
+
+        logger.info(
+            "Starting persistent agy session for chat=%s cwd=%s conv=%s",
+            chat_id,
+            workdir,
+            cfg.conversation_id,
+        )
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=workdir,
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=32 * 1024 * 1024,
+            start_new_session=True,
+        )
+        try:
+            session = PersistentSession(proc)
+            self.sessions[chat_id] = session
+            return session
+        except BaseException:
+            with suppress(ProcessLookupError, OSError):
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            raise
+
+    async def _get_or_start_session(
+        self: Any, chat_id: int, cfg: ChatConfig
+    ) -> tuple[PersistentSession, bool]:
+        """Return (session, reused)."""
+        existing = self.sessions.get(chat_id)
+        if existing and existing.alive:
+            return existing, True
+        if existing:
+            await self._close_session(chat_id)
+        return await self._start_session(chat_id, cfg), False
+
+    async def _close_session(
+        self: Any, chat_id: int, force: bool = False
+    ) -> None:
+        prewarm = self._prewarm_tasks.pop(chat_id, None)
+        if prewarm and not prewarm.done() and asyncio.current_task() is not prewarm:
+            prewarm.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await prewarm
+        await self.approval_bridge.cancel_for_chat(chat_id)
+        session = self.sessions.pop(chat_id, None)
+        if session:
+            await session.close(force=force)
+
+    async def _prewarm_one(self: Any, chat_id: int) -> None:
+        if self._shutting_down:
+            return
+        lock = self.chat_locks[chat_id]
+        if lock.locked():
+            return
+        async with lock:
+            if self._shutting_down:
+                return
+            existing = self.sessions.get(chat_id)
+            if existing and existing.alive:
+                return
+            cfg = self.store.get(chat_id)
+            try:
+                async with self._prewarm_sem:
+                    await self._start_session(chat_id, cfg)
+                logger.info("Prewarmed agy session for chat=%s", chat_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Prewarm failed for chat=%s: %s", chat_id, exc)
+
+    def _schedule_prewarm(self: Any, chat_id: int) -> None:
+        if self._shutting_down:
+            return
+        prev = self._prewarm_tasks.get(chat_id)
+        if prev and not prev.done():
+            prev.cancel()
+        task = asyncio.create_task(self._prewarm_one(chat_id))
+        self._prewarm_tasks[chat_id] = task
+
+        def _cleanup(done_task: asyncio.Task[None]) -> None:
+            if self._prewarm_tasks.get(chat_id) is done_task:
+                self._prewarm_tasks.pop(chat_id, None)
+
+        task.add_done_callback(_cleanup)
+
+    async def _restart_session_bg(self: Any, chat_id: int) -> None:
+        await self._close_session(chat_id)
+        self._schedule_prewarm(chat_id)
+
+    async def _reap_idle_sessions(self: Any) -> int:
+        """Close persistent agy child processes that have been idle past session_idle_timeout."""
+        if self.session_idle_timeout <= 0:
+            return 0
+        now = time.monotonic()
+        reaped = 0
+        for chat_id, session in list(self.sessions.items()):
+            if chat_id in self.running_chats or self.pending_queues.get(chat_id):
+                continue
+            lock = self.chat_locks[chat_id]
+            if lock.locked():
+                continue
+            if (now - session.last_active_at) < self.session_idle_timeout:
+                continue
+            async with lock:
+                cur = self.sessions.get(chat_id)
+                if (
+                    cur is None
+                    or chat_id in self.running_chats
+                    or self.pending_queues.get(chat_id)
+                    or (time.monotonic() - cur.last_active_at) < self.session_idle_timeout
+                ):
+                    continue
+                logger.info(
+                    "Hibernating idle agy session for chat=%s (idle %.0fs) to free RAM.",
+                    chat_id,
+                    time.monotonic() - cur.last_active_at,
+                )
+                await self._close_session(chat_id)
+                reaped += 1
+        return reaped
+
+    async def _cleanup_stale_approvals(self: Any) -> None:
+        """Periodically clean up stale approvals, idle sessions, and expired uploads."""
+        last_upload_cleanup = time.monotonic()
+        while not self._shutting_down:
+            try:
+                await asyncio.sleep(60)
+                self.approval_bridge.cleanup_stale(max_age_secs=300.0)
+                await self._reap_idle_sessions()
+                now = time.monotonic()
+                if (now - last_upload_cleanup) >= 86400:
+                    await asyncio.to_thread(self._cleanup_old_uploads)
+                    last_upload_cleanup = now
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.debug("Background maintenance error: %s", exc)
+
+    # ---------------- agy Subcommand & Telemetry Queries ----------------
+
+    async def _run_agy_subcommand(
+        self: Any,
+        subcmd: str,
+        extra_args: list[str],
+        timeout_msg: str,
+        timeout: float = 15.0,
+    ) -> tuple[int, str, str]:
+        """Run a short-lived agy subcommand asynchronously with process-group cleanup."""
+        async with self._subcmd_sem:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    self.agy_bin,
+                    subcmd,
+                    *extra_args,
+                    env=self._build_child_env(),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    start_new_session=True,
+                )
+            except FileNotFoundError:
+                return -1, "", f"找不到 agy 可执行文件: {self.agy_bin}"
+            except Exception as exc:
+                return -1, "", str(exc)
+
+            async def _kill_proc_group() -> None:
+                if proc.returncode is None:
+                    with suppress(ProcessLookupError, OSError):
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                with suppress(asyncio.TimeoutError, Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(
+                    proc.communicate(), timeout=timeout
+                )
+            except asyncio.TimeoutError:
+                await _kill_proc_group()
+                return -1, "", timeout_msg
+            except asyncio.CancelledError:
+                await _kill_proc_group()
+                raise
+
+            rc = proc.returncode if proc.returncode is not None else -1
+            return (
+                rc,
+                stdout_b.decode("utf-8", errors="replace"),
+                stderr_b.decode("utf-8", errors="replace"),
+            )
+
+    async def fetch_credits_info(self: Any) -> CreditsInfo:
+        rc, out, err = await self._run_agy_subcommand(
+            "-p",
+            ["/credits", "--output-format", "json"],
+            "查询 AI Credits 超时",
+        )
+        if rc == 0 and out.strip():
+            return parse_agy_credits_output(out)
+        detail = (err or out).strip()[:200]
+        return CreditsInfo(logged_in=False, error=detail or f"code={rc}")
+
+    async def fetch_usage_text(self: Any) -> str:
+        usage_res, credits_info = await asyncio.gather(
+            self._run_agy_subcommand("usage", ["--json"], "查询剩余额度超时"),
+            self.fetch_credits_info(),
+        )
+        rc, out, err = usage_res
+        if rc == 0 and out.strip():
+            return format_agy_usage_output(out, credits_info=credits_info)
+
+        rc_txt, out_txt, err_txt = await self._run_agy_subcommand(
+            "usage", [], "查询剩余额度超时"
+        )
+        if rc_txt == 0 and out_txt.strip():
+            return format_agy_usage_output(out_txt, credits_info=credits_info)
+
+        detail = (err or err_txt or out or out_txt).strip()
+        if len(detail) > 500:
+            detail = detail[:500] + "…"
+        return (
+            f"<b>❌ 查询剩余额度失败</b> <i>(code={rc})</i>\n\n"
+            f"<pre><code>{_h(detail or '(无详细错误信息)')}</code></pre>"
+        )
+
+    async def fetch_available_models(
+        self: Any, force_refresh: bool = False
+    ) -> tuple[list[tuple[str, str]], str | None]:
+        if self.env_models:
+            return list(self.env_models), None
+
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and self._cached_models
+            and (now - self._models_cached_at) < self._get_model_cache_ttl()
+        ):
+            return list(self._cached_models), None
+
+        rc_json, out_json, _ = await self._run_agy_subcommand(
+            "models", ["--json"], "获取模型列表超时"
+        )
+        if rc_json == 0:
+            models = parse_agy_models_output(out_json)
+            if models:
+                self._cached_models = models
+                self._models_cached_at = time.monotonic()
+                return list(models), None
+
+        rc, out_txt, err_txt = await self._run_agy_subcommand(
+            "models", [], "获取模型列表超时"
+        )
+        models = parse_agy_models_output(out_txt)
+        if not models and err_txt:
+            models = parse_agy_models_output(err_txt)
+        if models:
+            self._cached_models = models
+            self._models_cached_at = time.monotonic()
+            return list(models), None
+
+        logger.warning(
+            "agy models returned no parseable models (rc=%s) stdout=%r stderr=%r",
+            rc,
+            out_txt[:300],
+            err_txt[:300],
+        )
+        snippet = (err_txt or out_txt).strip().splitlines()
+        hint = snippet[0][:120] if snippet else f"exit code={rc}"
+        return list(self._cached_models), f"未能从 `agy models` 解析出模型列表（{hint}）"

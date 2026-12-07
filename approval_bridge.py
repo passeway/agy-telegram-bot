@@ -8,6 +8,7 @@ import logging
 import secrets
 import time
 from collections import defaultdict
+from pathlib import Path
 from typing import Any, Callable
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -15,6 +16,7 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 
 from agy_telemetry import _h, approval_command_key
+from audit_log import ApprovalAuditLog
 from session_runtime import PendingApproval
 
 logger = logging.getLogger("agy-telegram-bot")
@@ -27,6 +29,7 @@ class ApprovalBridge:
         self,
         allowed_users: set[int],
         approval_timeout: float = 120.0,
+        audit_log_path: Path | None = None,
     ) -> None:
         self.allowed_users = allowed_users
         self.approval_timeout = approval_timeout
@@ -37,6 +40,40 @@ class ApprovalBridge:
         self.session_allowed_cmds: dict[int, set[str]] = defaultdict(set)
         self.last_prompt_message_id: dict[int, int] = {}
         self._bot: Any = None
+        self.audit_log: ApprovalAuditLog | None = (
+            ApprovalAuditLog(audit_log_path) if audit_log_path is not None else None
+        )
+
+    def _record_audit(
+        self,
+        *,
+        chat_id: int,
+        decision: str,
+        action: str,
+        tool_name: str,
+        target: str,
+        cwd: str = "",
+        bypass_sandbox: bool = False,
+        allow_key: str | None = None,
+        request_id: str | None = None,
+        actor_id: int | None = None,
+        reason: str = "",
+    ) -> None:
+        if self.audit_log is None:
+            return
+        self.audit_log.record(
+            chat_id=chat_id,
+            decision=decision,
+            action=action,
+            tool_name=tool_name,
+            target=target,
+            cwd=cwd,
+            bypass_sandbox=bypass_sandbox,
+            allow_key=allow_key,
+            request_id=request_id,
+            actor_id=actor_id,
+            reason=reason,
+        )
 
     def bind_bot(self, bot: Any) -> None:
         self._bot = bot
@@ -81,6 +118,18 @@ class ApprovalBridge:
         for req_id in list(self.pending_approvals.keys()):
             pending = self.pending_approvals.pop(req_id, None)
             if pending and not pending.future.done():
+                self._record_audit(
+                    chat_id=pending.chat_id,
+                    decision="deny",
+                    action="shutdown",
+                    tool_name=pending.tool_name,
+                    target=pending.command,
+                    cwd=pending.cwd,
+                    bypass_sandbox=pending.bypass_sandbox,
+                    allow_key=pending.allow_key,
+                    request_id=pending.request_id,
+                    reason="Bot shutting down.",
+                )
                 pending.future.set_result(
                     {"decision": "deny", "reason": "Bot shutting down."}
                 )
@@ -104,6 +153,18 @@ class ApprovalBridge:
         for req_id in stale_keys:
             pending = self.pending_approvals.pop(req_id, None)
             if pending and not pending.future.done():
+                self._record_audit(
+                    chat_id=pending.chat_id,
+                    decision="deny",
+                    action="stale",
+                    tool_name=pending.tool_name,
+                    target=pending.command,
+                    cwd=pending.cwd,
+                    bypass_sandbox=pending.bypass_sandbox,
+                    allow_key=pending.allow_key,
+                    request_id=pending.request_id,
+                    reason="Stale approval cleaned up.",
+                )
                 pending.future.set_result(
                     {"decision": "deny", "reason": "Stale approval cleaned up."}
                 )
@@ -118,6 +179,18 @@ class ApprovalBridge:
                 continue
             self.pending_approvals.pop(req_id, None)
             if not pending.future.done():
+                self._record_audit(
+                    chat_id=pending.chat_id,
+                    decision="deny",
+                    action="cancelled",
+                    tool_name=pending.tool_name,
+                    target=pending.command,
+                    cwd=pending.cwd,
+                    bypass_sandbox=pending.bypass_sandbox,
+                    allow_key=pending.allow_key,
+                    request_id=pending.request_id,
+                    reason=reason,
+                )
                 pending.future.set_result({"decision": "deny", "reason": reason})
             if pending.message is not None:
                 try:
@@ -275,15 +348,39 @@ class ApprovalBridge:
                 allow_key,
                 chat_id,
             )
+            reason = f"Session-allowed command ({allow_key}) in Telegram."
+            self._record_audit(
+                chat_id=chat_id,
+                decision="allow",
+                action="session_auto",
+                tool_name=tool_name,
+                target=display_cmd,
+                cwd=cwd,
+                bypass_sandbox=bypass_sandbox,
+                allow_key=allow_key,
+                reason=reason,
+            )
             return {
                 "decision": "allow",
-                "reason": f"Session-allowed command ({allow_key}) in Telegram.",
+                "reason": reason,
             }
 
         if self._bot is None:
+            reason = "Telegram bot application is not ready."
+            self._record_audit(
+                chat_id=chat_id,
+                decision="deny",
+                action="error",
+                tool_name=tool_name,
+                target=display_cmd,
+                cwd=cwd,
+                bypass_sandbox=bypass_sandbox,
+                allow_key=allow_key,
+                reason=reason,
+            )
             return {
                 "decision": "deny",
-                "reason": "Telegram bot application is not ready.",
+                "reason": reason,
             }
 
         request_id = secrets.token_hex(6)
@@ -299,6 +396,7 @@ class ApprovalBridge:
             allow_key=allow_key,
             future=future,
             created_at=time.monotonic(),
+            tool_name=tool_name,
         )
         self.pending_approvals[request_id] = pending
 
@@ -346,9 +444,22 @@ class ApprovalBridge:
         except TelegramError as exc:
             self.pending_approvals.pop(request_id, None)
             logger.warning("Failed to send Telegram approval prompt: %s", exc)
+            reason = f"Failed to send Telegram prompt: {exc}"
+            self._record_audit(
+                chat_id=chat_id,
+                decision="deny",
+                action="error",
+                tool_name=tool_name,
+                target=display_cmd,
+                cwd=cwd,
+                bypass_sandbox=bypass_sandbox,
+                allow_key=allow_key,
+                request_id=request_id,
+                reason=reason,
+            )
             return {
                 "decision": "deny",
-                "reason": f"Failed to send Telegram prompt: {exc}",
+                "reason": reason,
             }
 
         try:
@@ -365,10 +476,36 @@ class ApprovalBridge:
                     )
                 except TelegramError:
                     pass
-            return {"decision": "deny", "reason": "Telegram approval timed out."}
+            reason = "Telegram approval timed out."
+            self._record_audit(
+                chat_id=chat_id,
+                decision="deny",
+                action="timeout",
+                tool_name=tool_name,
+                target=display_cmd,
+                cwd=cwd,
+                bypass_sandbox=bypass_sandbox,
+                allow_key=allow_key,
+                request_id=request_id,
+                reason=reason,
+            )
+            return {"decision": "deny", "reason": reason}
         except asyncio.CancelledError:
             self.pending_approvals.pop(request_id, None)
-            return {"decision": "deny", "reason": "Approval request cancelled."}
+            reason = "Approval request cancelled."
+            self._record_audit(
+                chat_id=chat_id,
+                decision="deny",
+                action="cancelled",
+                tool_name=tool_name,
+                target=display_cmd,
+                cwd=cwd,
+                bypass_sandbox=bypass_sandbox,
+                allow_key=allow_key,
+                request_id=request_id,
+                reason=reason,
+            )
+            return {"decision": "deny", "reason": reason}
 
     async def handle_callback(
         self, update: Update, is_allowed: Callable[[Update], bool]
@@ -433,6 +570,22 @@ class ApprovalBridge:
             toast = "已拒绝执行"
             header = "❌ 已拒绝执行"
 
+        actor = update.effective_user
+        actor_id = actor.id if actor else None
+        audit_action = action if action in ("once", "session") else "deny"
+        self._record_audit(
+            chat_id=pending.chat_id,
+            decision=decision["decision"],
+            action=audit_action,
+            tool_name=pending.tool_name,
+            target=pending.command,
+            cwd=pending.cwd,
+            bypass_sandbox=pending.bypass_sandbox,
+            allow_key=pending.allow_key,
+            request_id=pending.request_id,
+            actor_id=actor_id,
+            reason=decision["reason"],
+        )
         pending.future.set_result(decision)
         await query.answer(toast)
 

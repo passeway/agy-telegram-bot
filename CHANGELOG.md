@@ -2,6 +2,18 @@
 
 All notable changes to `agy-telegram-bot` are documented in this file.
 
+## [v1.3.0] - 2026-12-07
+
+### 架构模块化重构
+- **渐进式拆分 `bot.py`（3,050 行 → 850 行）**：按职责拆分为 `handlers/`（`commands.py`、`messaging.py`）、`services/`（`session_service.py`）与 `ui/`（`cards.py`），保持 `AgyTelegramBot` 接口与现有测试 100% 兼容，单文件均控制在 1,000 行以内。
+- **热重启预检与受控文件保护同步升级**：`_preflight_syntax_check()` 全量覆盖拆分子包与新增模块；`approval_hook.py` 将 `handlers/`、`services/`、`ui/`、`audit_log.py`、`diagnostics.py`、`agy_tg.py` 及 `approval_audit.jsonl*` 纳入写保护范围。
+
+### 轻量运维 CLI 与安全审计
+- **新增 `agy-tg` 轻量运维 CLI（`agy_tg.py`）**：纯标准库实现 `agy-tg doctor`、`agy-tg status`、`agy-tg logs`、`agy-tg audit`（支持 `--json` 输出）；`install-service.sh` 自动安装至 `~/.local/bin/agy-tg` 并在部署末尾运行自检。
+- **结构化审批审计日志（`audit_log.py`）**：`ApprovalBridge` 全量审批决策（`once` / `session` / `session_auto` / `deny` / `timeout` / `cancelled` / `stale` / `shutdown` / `error`）自动落盘 `approval_audit.jsonl`（`0600` 权限、带文件锁与 2 MiB 自动轮转，支持 `AGY_AUDIT_LOG` 自定义或关闭）。
+- **统一启动与运维自检（`diagnostics.py`）**：覆盖 `.env` 配置与权限、`state.json` 解析与权限、`hooks.json` 健康状态、`agy` CLI 版本可用性、工作区目录及敏感运行路径权限；启动日志自动输出汇总，存在异常时在 `/status` 卡片精简告警。
+- 新增 `test_ops_and_audit.py`，自动化单元测试扩充至 **88 项**。
+
 ## [v1.2.0] - 2026-12-06
 
 ### 新增功能与体验优化

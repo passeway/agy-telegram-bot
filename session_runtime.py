@@ -143,6 +143,7 @@ class PendingApproval:
     future: asyncio.Future[dict[str, str]]
     message: Any = None
     created_at: float = 0.0
+    tool_name: str = "run_command"
 
 
 class BotStateStore:

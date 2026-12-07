@@ -1,6 +1,6 @@
 # Antigravity (`agy`) Telegram 双向控制机器人
 
-> **v1.2.0** · 把官方 Google Antigravity CLI（`agy`）的完整终端体验搬进个人 Telegram 对话框。
+> **v1.3.0** · 把官方 Google Antigravity CLI（`agy`）的完整终端体验搬进个人 Telegram 对话框。
 
 通过 Telegram 远程与本机官方 Antigravity CLI（`agy`）进行常驻多轮对话，支持一键切换模型与推理强度、实时查看上下文占用与账号剩余额度、`/compact` 保留记忆压缩、Markdown 代码块一键复制、以及终端命令 Telegram 按钮授权。
 
@@ -49,6 +49,7 @@ vim .env
 - `AGY_MODELS`：自定义 `/model` 按钮列表（留空则自动执行 `agy models` 获取）
 - `ALLOW_UNSAFE_MODE`：是否允许在 Telegram 内开启 `unsafe` 免确认模式（默认 `false` 锁定）
 - `SESSION_IDLE_MINUTES`：常驻 `agy` 子进程空闲自动休眠释放内存的分钟数（默认 `60`）
+- `AGY_AUDIT_LOG`：审批审计日志路径（默认项目根目录 `approval_audit.jsonl`，设为 `off` 可关闭）
 - `TELEGRAM_PROXY`：访问 Telegram API 的 HTTP/SOCKS5 代理地址
 
 ### 4. 启用 Telegram 命令与安全受控文件授权弹窗（可选，推荐）
@@ -69,12 +70,13 @@ sudo bash install-service.sh
 
 > 安装脚本会自动完成：权限收紧、生成 `~/.gemini/config/hooks.json`、从 `templates/` 非覆盖初始化 `~/.agents/rules/memory.md` 长期记忆与 `~/.agents/skills/` 按需技能库（若本机已存在则保留原文件不覆盖），并注册启动 `systemd` 服务。
 
-常用运维命令：
+常用运维命令（安装脚本会自动将 `agy-tg` 安装至 `~/.local/bin/agy-tg`）：
 
 ```bash
-systemctl status agy-telegram-bot
-journalctl -u agy-telegram-bot -n 30 --no-pager
-systemctl restart agy-telegram-bot
+agy-tg doctor           # 一键自检配置、权限、hooks.json、工作区与 agy CLI
+agy-tg status           # 查看 systemd 服务状态、活跃会话与审批审计统计
+agy-tg logs -n 50       # 查看最近 50 行服务日志（加 -f 实时跟踪）
+agy-tg audit -n 20      # 查看最近命令/受控文件审批审计记录（支持 --decision allow|deny）
 ```
 
 ## 支持的 Telegram 命令
@@ -105,18 +107,22 @@ systemctl restart agy-telegram-bot
 
 ```bash
 .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/pytest test_core_parsers.py test_parser.py -q
+.venv/bin/pytest test_core_parsers.py test_parser.py test_ops_and_audit.py -q
 ```
 
 ## 项目结构
 
-- `bot.py`：Telegram 交互控制、指令与卡片路由、自动预热与安全热重启
-- `approval_bridge.py`：本机回环审批 HTTP 服务（`127.0.0.1:0`）、会话放行与按钮授权回调
+- `bot.py`：核心配置装配、轮次执行主循环、热重启与路由注册
+- `handlers/`：`commands.py`（斜杠命令与面板回调）、`messaging.py`（消息安全收发、排队、引用与媒体组聚合）
+- `services/`：`session_service.py`（常驻会话生命周期、预热、空闲休眠与 `agy` 子命令遥测）
+- `ui/`：`cards.py`（Telegram HTML 仪表盘、模型/强度选择器、权限与历史会话卡片构建）
+- `approval_bridge.py` & `audit_log.py`：本机回环审批 HTTP 服务（`127.0.0.1:0`）、会话放行、按钮授权回调与 `0600` JSONL 审批审计日志
+- `diagnostics.py` & `agy_tg.py`：统一启动/运维健康自检与 `agy-tg` 轻量运维 CLI（`doctor` / `status` / `logs` / `audit`）
 - `session_runtime.py`：原子状态存储（`.lock`）、常驻会话进程管理、上传文件名净化与参数校验
-- `agy_telemetry.py`：CLI 输出解析、上下文与历史会话扫描、HTML 卡片构建
+- `agy_telemetry.py`：CLI 输出解析、上下文与历史会话扫描、HTML 报告渲染
 - `stream_parser.py`：`agy --output-format stream-json` 事件流解析
 - `tg_markdown.py`：Markdown → 结构化 Telegram HTML 转换与代码块安全分段
-- `approval_hook.py` & `hooks.json`：Antigravity `PreToolUse` 命令授权钩子
+- `approval_hook.py` & `hooks.json`：Antigravity `PreToolUse` 命令与受控文件授权钩子
 - `templates/`：跨机开箱可用的脱敏长期记忆（`rules/memory.md`）与按需技能模板（`skills/*/SKILL.md`）
 
 ## 安全与合规说明

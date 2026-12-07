@@ -23,10 +23,16 @@ PROTECTED_BOT_FILENAMES = frozenset(
         "agy_telemetry.py",
         "stream_parser.py",
         "tg_markdown.py",
+        "audit_log.py",
+        "diagnostics.py",
+        "agy_tg.py",
         "install-service.sh",
         "state.json",
         "state.tmp",
         "state.json.lock",
+        "approval_audit.jsonl",
+        "approval_audit.jsonl.1",
+        "approval_audit.jsonl.lock",
         ".restart_notify.json",
     }
 )
@@ -73,13 +79,17 @@ def is_protected_file_target(
         return True
 
     protected_dir = (app_dir if app_dir is not None else BOT_APP_DIR).resolve()
-    for subdir_name in (".venv", ".git"):
+    for subdir_name in (".venv", ".git", "handlers", "services", "ui"):
         sub_dir = protected_dir / subdir_name
         if resolved == sub_dir or sub_dir in resolved.parents:
             return True
 
     if resolved.parent == protected_dir:
-        if fname in PROTECTED_BOT_FILENAMES or resolved.suffix.lower() in PROTECTED_BOT_SUFFIXES:
+        if (
+            fname in PROTECTED_BOT_FILENAMES
+            or fname.startswith("approval_audit.jsonl")
+            or resolved.suffix.lower() in PROTECTED_BOT_SUFFIXES
+        ):
             return True
 
     return False
