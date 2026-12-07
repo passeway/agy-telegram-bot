@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import os
 import re
 import shlex
 from dataclasses import dataclass, replace
@@ -60,21 +61,28 @@ MODEL_STATUS_WORDS = frozenset(
         "false",
     }
 )
+TRUSTED_SYSTEM_BIN_DIRS = frozenset(
+    {
+        "/bin",
+        "/usr/bin",
+        "/sbin",
+        "/usr/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+    }
+)
 SAFE_SESSION_BINARIES = frozenset(
     {
         "ls",
         "ll",
         "la",
         "dir",
-        "tree",
         "pwd",
         "whoami",
         "id",
         "groups",
         "uname",
-        "hostname",
         "uptime",
-        "date",
         "cal",
         "df",
         "du",
@@ -89,16 +97,9 @@ SAFE_SESSION_BINARIES = frozenset(
         "lsof",
         "ss",
         "netstat",
-        "ping",
-        "dig",
-        "nslookup",
-        "host",
-        "traceroute",
         "cat",
         "head",
         "tail",
-        "less",
-        "more",
         "wc",
         "nl",
         "file",
@@ -113,28 +114,15 @@ SAFE_SESSION_BINARIES = frozenset(
         "egrep",
         "fgrep",
         "rg",
-        "ag",
-        "fd",
         "diff",
         "cmp",
         "md5sum",
         "sha1sum",
         "sha256sum",
         "b2sum",
-        "sort",
-        "uniq",
         "cut",
         "tr",
         "jq",
-        "yq",
-        "pytest",
-        "py.test",
-        "ruff",
-        "flake8",
-        "mypy",
-        "pyright",
-        "eslint",
-        "tsc",
     }
 )
 SAFE_SESSION_SUBCOMMANDS: dict[str, frozenset[str]] = {
@@ -180,9 +168,7 @@ SAFE_SESSION_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "gh": frozenset({"status"}),
     "pip": frozenset({"list", "show", "freeze", "check"}),
     "pip3": frozenset({"list", "show", "freeze", "check"}),
-    "uv": frozenset({"tree", "version"}),
     "npm": frozenset({"list", "ls", "outdated", "view", "info"}),
-    "cargo": frozenset({"check", "test", "clippy", "tree", "version"}),
     "agy": frozenset({"models", "usage", "version"}),
 }
 
@@ -836,8 +822,78 @@ def group_models_by_family(models: list[tuple[str, str]]) -> list[ModelFamily]:
     return result
 
 
+def _is_trusted_executable_path(raw_cmd: str) -> bool:
+    """Validate that an absolute command path points to an existing trusted system executable."""
+    if not raw_cmd.startswith("/"):
+        return False
+    if ".." in raw_cmd.split("/"):
+        return False
+    norm_path = Path(os.path.normpath(raw_cmd))
+    if str(norm_path.parent) not in TRUSTED_SYSTEM_BIN_DIRS:
+        return False
+    try:
+        resolved = norm_path.resolve(strict=True)
+    except OSError:
+        return False
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        return False
+    if str(resolved.parent) not in TRUSTED_SYSTEM_BIN_DIRS:
+        return False
+    try:
+        if resolved.stat().st_mode & 0o022:
+            return False
+    except OSError:
+        return False
+    return True
+
+
+def _has_unsafe_read_only_args(exe_low: str, args: list[str]) -> bool:
+    """Reject flags/arguments that write files, mutate state, or spawn external commands."""
+    if exe_low == "journalctl":
+        return any(
+            t.startswith(
+                (
+                    "--vacuum",
+                    "--rotate",
+                    "--flush",
+                    "--relinquish",
+                    "--sync",
+                    "--setup-keys",
+                    "--update-catalog",
+                )
+            )
+            for t in args
+        )
+    if exe_low == "rg":
+        return any(
+            t in ("--pre", "--pre-glob", "--hostname-bin")
+            or t.startswith(("--pre=", "--pre-glob=", "--hostname-bin="))
+            for t in args
+        )
+    if exe_low == "ss":
+        for t in args:
+            if t == "--kill" or t.startswith("--kill="):
+                return True
+            if t.startswith("-") and not t.startswith("--") and "K" in t[1:]:
+                return True
+        return False
+    if exe_low == "git":
+        return any(
+            t in ("--output", "--ext-diff", "--textconv", "--exec", "-c", "--config")
+            or t.startswith(("--output=", "--exec=", "--config="))
+            for t in args
+        )
+    if exe_low == "systemctl":
+        return any(
+            t in ("-H", "--host", "-M", "--machine")
+            or t.startswith(("--host=", "--machine="))
+            for t in args
+        )
+    return False
+
+
 def approval_command_key(command: str, bypass_sandbox: bool = False) -> str | None:
-    """Return a session-allowlist key ONLY for read-only/diagnostic commands; None forces per-call approval."""
+    """Return a session-allowlist key ONLY for strictly read-only/diagnostic commands; None forces per-call approval."""
     text = (command or "").strip()
     if not text or bypass_sandbox or SHELL_META_RE.search(text):
         return None
@@ -848,18 +904,17 @@ def approval_command_key(command: str, bypass_sandbox: bool = False) -> str | No
     if not tokens:
         return None
     raw_cmd = tokens[0]
-    if "/" in raw_cmd and not raw_cmd.startswith("/"):
-        return None
+    if "/" in raw_cmd:
+        if not _is_trusted_executable_path(raw_cmd):
+            return None
     exe = Path(raw_cmd).name
     exe_low = exe.lower()
     if not exe_low:
         return None
+    args = tokens[1:]
+    if _has_unsafe_read_only_args(exe_low, args):
+        return None
     if exe_low == "journalctl":
-        if any(
-            t.startswith(("--vacuum", "--rotate", "--flush", "--relinquish"))
-            for t in tokens[1:]
-        ):
-            return None
         return "journalctl"
     if exe_low in SAFE_SESSION_SUBCOMMANDS:
         if len(tokens) >= 2 and not tokens[1].startswith("-"):

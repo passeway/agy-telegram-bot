@@ -734,6 +734,163 @@ class TestModularProtectedFiles(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    def test_session_allowlist_blocks_write_flags_code_exec_and_untrusted_paths(self) -> None:
+        from agy_telemetry import approval_command_key
+
+        # Commands capable of writing files, mutating state, or executing code must never be session-allowed
+        unsafe_cmds = (
+            "sort -o target.txt input.txt",
+            "sort --output=target.txt input.txt",
+            "sort --compress-program=sh input.txt",
+            "uniq input.txt output.txt",
+            "tree -o out.txt",
+            "fd -x rm",
+            "rg --pre sh pattern",
+            "rg --pre=sh pattern",
+            "ss -K dst 1.2.3.4",
+            "ss -tK",
+            "ss --kill",
+            "git diff --output=/tmp/out.patch",
+            "git log --ext-diff",
+            "git status -c core.fsmonitor=evil",
+            "systemctl -H remote status nginx",
+            "journalctl --sync",
+            "date -s 2020-01-01",
+            "hostname evil",
+            "pytest -q",
+            "ruff check --fix .",
+            "mypy .",
+            "cargo test",
+            "yq -i '.a=1' file.yaml",
+            "less /etc/passwd",
+            "/usr/bin/../../tmp/ls -la",
+            "/usr/bin/definitely_nonexistent_ls -la",
+        )
+        for cmd in unsafe_cmds:
+            self.assertIsNone(
+                approval_command_key(cmd),
+                f"Expected unsafe command rejected from session allowlist: {cmd}",
+            )
+
+        # Untrusted absolute path with a whitelisted basename (/tmp/.../ls) must be rejected
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_ls = Path(tmp) / "ls"
+            fake_ls.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
+            os.chmod(fake_ls, 0o755)
+            self.assertIsNone(approval_command_key(f"{fake_ls} -la"))
+
+        # Genuine read-only commands and trusted system binaries remain allowed
+        self.assertEqual(approval_command_key("ls -la"), "ls")
+        self.assertEqual(approval_command_key("/usr/bin/ls -la"), "ls")
+        self.assertEqual(approval_command_key("rg pattern src/"), "rg")
+        self.assertEqual(approval_command_key("ss -tlnp"), "ss")
+        self.assertEqual(approval_command_key("git diff HEAD"), "git diff")
+        self.assertEqual(
+            approval_command_key("systemctl status agy-telegram-bot"),
+            "systemctl status",
+        )
+        self.assertEqual(
+            approval_command_key("journalctl -u agy-telegram-bot -n 20"),
+            "journalctl",
+        )
+
+    def test_stop_during_delayed_session_start_skips_run_turn_and_closes_session(self) -> None:
+        old_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        old_users = os.environ.get("ALLOWED_USER_IDS")
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TESTTOKEN"
+            os.environ["ALLOWED_USER_IDS"] = "42"
+            bot = AgyTelegramBot()
+
+            started = asyncio.Event()
+            release_start = asyncio.Event()
+            fake_session = SimpleNamespace(
+                alive=True,
+                proc=SimpleNamespace(pid=99999, returncode=None),
+                close=AsyncMock(),
+            )
+
+            async def delayed_start(chat_id: int, cfg: object) -> tuple[object, bool]:
+                started.set()
+                await release_start.wait()
+                bot.sessions[chat_id] = fake_session  # type: ignore[assignment]
+                return fake_session, False
+
+            bot._get_or_start_session = delayed_start  # type: ignore[method-assign]
+            bot._run_turn = AsyncMock()  # type: ignore[method-assign]
+            bot._close_session = AsyncMock()  # type: ignore[method-assign]
+
+            update = SimpleNamespace(
+                effective_user=SimpleNamespace(id=42, username="owner"),
+                effective_chat=SimpleNamespace(id=42),
+                effective_message=SimpleNamespace(reply_text=AsyncMock()),
+            )
+            context = SimpleNamespace(
+                bot=SimpleNamespace(send_chat_action=AsyncMock())
+            )
+
+            async def _run() -> None:
+                task = asyncio.create_task(bot.execute_prompt(update, context, "hello"))
+                await started.wait()
+                # /stop arrives while session startup is still in flight
+                await bot.cmd_stop(update, context)
+                release_start.set()
+                await task
+
+            asyncio.run(_run())
+
+            bot._run_turn.assert_not_called()
+            bot._close_session.assert_awaited_once_with(42)
+        finally:
+            if old_token is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = old_token
+            if old_users is None:
+                os.environ.pop("ALLOWED_USER_IDS", None)
+            else:
+                os.environ["ALLOWED_USER_IDS"] = old_users
+
+    def test_preflight_syntax_check_fails_on_missing_core_modules(self) -> None:
+        import bot as bot_mod
+
+        old_token = os.environ.get("TELEGRAM_BOT_TOKEN")
+        old_users = os.environ.get("ALLOWED_USER_IDS")
+        old_base_dir = bot_mod.BASE_DIR
+        try:
+            os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TESTTOKEN"
+            os.environ["ALLOWED_USER_IDS"] = "42"
+            bot = AgyTelegramBot()
+
+            with tempfile.TemporaryDirectory() as tmp:
+                empty_dir = Path(tmp)
+                bot_mod.BASE_DIR = empty_dir
+                err_empty = bot._preflight_syntax_check()
+                self.assertIsNotNone(err_empty)
+                self.assertIn("缺少核心模块", err_empty or "")
+
+                # Populate all required modules except one -> must still fail naming the missing file
+                missing_rel = "handlers/commands.py"
+                for rel in bot.REQUIRED_CORE_MODULES:
+                    if rel == missing_rel:
+                        continue
+                    p = empty_dir / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("# valid python\n", encoding="utf-8")
+                err_partial = bot._preflight_syntax_check()
+                self.assertIsNotNone(err_partial)
+                self.assertIn(missing_rel, err_partial or "")
+        finally:
+            bot_mod.BASE_DIR = old_base_dir
+            if old_token is None:
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["TELEGRAM_BOT_TOKEN"] = old_token
+            if old_users is None:
+                os.environ.pop("ALLOWED_USER_IDS", None)
+            else:
+                os.environ["ALLOWED_USER_IDS"] = old_users
+
 
 if __name__ == "__main__":
     unittest.main()

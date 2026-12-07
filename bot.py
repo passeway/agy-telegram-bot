@@ -422,11 +422,29 @@ class AgyTelegramBot(
         was_cancelled = False
 
         try:
+            async def _abort_if_cancelled() -> bool:
+                if chat_id in self.cancelled_chats or self._shutting_down:
+                    await self._close_session(chat_id)
+                    if status_msg_box[0] is not None:
+                        await self.send_final_reply(
+                            update, status_msg_box[0], "🛑 任务已中断。"
+                        )
+                    return True
+                return False
+
             if is_compact:
                 status_msg_box[0] = await self.safe_reply_md(
                     update, "📦 正在压缩会话上下文，保留核心记忆..."
                 )
+            if await _abort_if_cancelled():
+                was_cancelled = True
+                return True
+
             session, reused = await self._get_or_start_session(chat_id, cfg)
+            if await _abort_if_cancelled():
+                was_cancelled = True
+                return True
+
             try:
                 state, hit_eof = await self._run_turn(
                     update, chat_id, cfg, prompt, session, status_msg_box
@@ -439,6 +457,7 @@ class AgyTelegramBot(
                 hit_eof
                 and reused
                 and chat_id not in self.cancelled_chats
+                and not self._shutting_down
                 and not state.has_turn_activity
             ):
                 logger.warning(
@@ -446,18 +465,19 @@ class AgyTelegramBot(
                     chat_id,
                 )
                 await self._close_session(chat_id)
+                if await _abort_if_cancelled():
+                    was_cancelled = True
+                    return True
                 session = await self._start_session(chat_id, cfg)
+                if await _abort_if_cancelled():
+                    was_cancelled = True
+                    return True
                 state, hit_eof = await self._run_turn(
                     update, chat_id, cfg, prompt, session, status_msg_box
                 )
 
-            if chat_id in self.cancelled_chats:
+            if await _abort_if_cancelled():
                 was_cancelled = True
-                await self._close_session(chat_id)
-                if status_msg_box[0] is not None:
-                    await self.send_final_reply(
-                        update, status_msg_box[0], "🛑 任务已中断。"
-                    )
                 return True
 
             if hit_eof:
@@ -564,30 +584,32 @@ class AgyTelegramBot(
 
     # ---------------- Hot Restart & Application Lifecycle ----------------
 
+    REQUIRED_CORE_MODULES: tuple[str, ...] = (
+        "bot.py",
+        "approval_bridge.py",
+        "session_runtime.py",
+        "agy_telemetry.py",
+        "stream_parser.py",
+        "tg_markdown.py",
+        "approval_hook.py",
+        "audit_log.py",
+        "diagnostics.py",
+        "agy_tg.py",
+        "services/__init__.py",
+        "services/session_service.py",
+        "ui/__init__.py",
+        "ui/cards.py",
+        "handlers/__init__.py",
+        "handlers/commands.py",
+        "handlers/messaging.py",
+    )
+
     def _preflight_syntax_check(self) -> str | None:
-        """Compile core modules before restarting so syntax errors never brick the bot."""
-        for fname in (
-            "bot.py",
-            "approval_bridge.py",
-            "session_runtime.py",
-            "agy_telemetry.py",
-            "stream_parser.py",
-            "tg_markdown.py",
-            "approval_hook.py",
-            "audit_log.py",
-            "diagnostics.py",
-            "agy_tg.py",
-            "services/__init__.py",
-            "services/session_service.py",
-            "ui/__init__.py",
-            "ui/cards.py",
-            "handlers/__init__.py",
-            "handlers/commands.py",
-            "handlers/messaging.py",
-        ):
+        """Verify all required core modules exist and compile cleanly before restarting."""
+        for fname in self.REQUIRED_CORE_MODULES:
             fpath = BASE_DIR / fname
             if not fpath.is_file():
-                continue
+                return f"缺少核心模块: {fname}"
             try:
                 py_compile.compile(str(fpath), doraise=True)
             except py_compile.PyCompileError as exc:
