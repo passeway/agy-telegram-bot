@@ -89,19 +89,32 @@ class SessionServiceMixin:
             if k not in _BOT_PRIVATE_ENV_KEYS and not k.startswith("AGY_TG_")
         }
 
-    async def _start_session(
+    def _build_session_env(
         self: Any, chat_id: int, cfg: ChatConfig
-    ) -> PersistentSession:
-        workdir = cfg.workdir if Path(cfg.workdir).is_dir() else str(Path.home())
-        cmd = self.build_agy_cmd(cfg)
+    ) -> dict[str, str]:
+        """Construct child env for persistent agy session with runtime bridge & audit paths."""
         env = self._build_child_env()
         if cfg.skip_permissions:
             env["AGY_TG_SKIP_PERMS"] = "1"
+        audit_path = getattr(self, "audit_log_path", None)
+        if audit_path is not None:
+            try:
+                env["AGY_TG_AUDIT_LOG"] = str(Path(audit_path).resolve())
+            except OSError:
+                env["AGY_TG_AUDIT_LOG"] = str(audit_path)
         self.approval_bridge.inject_env(
             env,
             chat_id=chat_id,
             enabled=self.should_enable_approval(cfg),
         )
+        return env
+
+    async def _start_session(
+        self: Any, chat_id: int, cfg: ChatConfig
+    ) -> PersistentSession:
+        workdir = cfg.workdir if Path(cfg.workdir).is_dir() else str(Path.home())
+        cmd = self.build_agy_cmd(cfg)
+        env = self._build_session_env(chat_id, cfg)
 
         logger.info(
             "Starting persistent agy session for chat=%s cwd=%s conv=%s",

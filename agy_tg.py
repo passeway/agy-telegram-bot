@@ -228,7 +228,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
     audit_path = _resolve_audit_path(app_dir)
     if audit_path is None:
         if args.json:
-            print("[]")
+            print(
+                json.dumps(
+                    {"enabled": False, "path": None, "entries": []},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
         else:
             print("审批审计已关闭（AGY_AUDIT_LOG 已禁用）。")
         return 0
@@ -238,7 +244,17 @@ def cmd_audit(args: argparse.Namespace) -> int:
         decision_filter=args.decision,
     )
     if args.json:
-        print(json.dumps(entries, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {
+                    "enabled": True,
+                    "path": str(audit_path),
+                    "entries": entries,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 0
     print(format_audit_entries_cli(entries))
     return 0

@@ -84,34 +84,41 @@ def _read_env_value_from_file(env_path: Path, target_key: str) -> str | None:
     return found
 
 
-def _resolve_protected_audit_paths(app_dir: Path) -> list[Path]:
-    """Return resolved paths for active audit log, its .1 backup, and .lock file."""
-    raw = os.environ.get("AGY_AUDIT_LOG")
-    if raw is None:
-        raw = _read_env_value_from_file(app_dir / ".env", "AGY_AUDIT_LOG")
-    if raw is not None:
+def _resolve_protected_audit_paths(app_dir: Path) -> set[Path]:
+    """Return resolved paths for active audit logs (runtime env + process env + .env) and their .1/.lock siblings."""
+    candidates: list[Path] = []
+    sources = (
+        os.environ.get("AGY_TG_AUDIT_LOG"),
+        os.environ.get("AGY_AUDIT_LOG"),
+        _read_env_value_from_file(app_dir / ".env", "AGY_AUDIT_LOG"),
+    )
+    saw_explicit_value = False
+    for raw in sources:
+        if raw is None:
+            continue
         val = raw.strip()
-        if val.lower() in _AUDIT_DISABLE_VALUES:
-            return []
-        if val:
-            candidate = Path(val).expanduser()
-            if not candidate.is_absolute():
-                candidate = app_dir / candidate
-        else:
-            candidate = app_dir / "approval_audit.jsonl"
-    else:
-        candidate = app_dir / "approval_audit.jsonl"
+        if not val or val.lower() in _AUDIT_DISABLE_VALUES:
+            continue
+        saw_explicit_value = True
+        p = Path(val).expanduser()
+        if not p.is_absolute():
+            p = app_dir / p
+        candidates.append(p)
 
-    paths: list[Path] = []
-    for p in (
-        candidate,
-        candidate.with_name(candidate.name + ".1"),
-        candidate.with_name(candidate.name + ".lock"),
-    ):
-        try:
-            paths.append(p.resolve())
-        except OSError:
-            paths.append(p)
+    if not saw_explicit_value:
+        candidates.append(app_dir / "approval_audit.jsonl")
+
+    paths: set[Path] = set()
+    for base in candidates:
+        for sibling in (
+            base,
+            base.with_name(base.name + ".1"),
+            base.with_name(base.name + ".lock"),
+        ):
+            try:
+                paths.add(sibling.resolve())
+            except OSError:
+                paths.add(sibling)
     return paths
 
 

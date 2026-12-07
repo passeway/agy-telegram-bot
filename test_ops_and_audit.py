@@ -307,8 +307,10 @@ class TestDiagnosticsAndCLI(unittest.TestCase):
                 )
             self.assertEqual(rc_aud, 0)
             aud_data = json.loads(buf_aud.getvalue())
-            self.assertEqual(len(aud_data), 1)
-            self.assertEqual(aud_data[0]["target"], "rm -rf /tmp/x")
+            self.assertTrue(aud_data["enabled"])
+            self.assertEqual(Path(aud_data["path"]), audit_file.resolve())
+            self.assertEqual(len(aud_data["entries"]), 1)
+            self.assertEqual(aud_data["entries"][0]["target"], "rm -rf /tmp/x")
 
     def test_status_card_shows_non_hook_diagnostic_warning_and_keeps_buttons(self) -> None:
         old_token = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -585,8 +587,10 @@ class TestModularProtectedFiles(unittest.TestCase):
                     rc_aud = agy_tg.main(["--app-dir", str(app_dir), "audit", "--json"])
                 self.assertEqual(rc_aud, 0)
                 aud_data = json.loads(buf_aud.getvalue())
-                self.assertEqual(len(aud_data), 1)
-                self.assertEqual(aud_data[0]["target"], "ls -la")
+                self.assertTrue(aud_data["enabled"])
+                self.assertEqual(Path(aud_data["path"]), custom_audit.resolve())
+                self.assertEqual(len(aud_data["entries"]), 1)
+                self.assertEqual(aud_data["entries"][0]["target"], "ls -la")
 
                 # Doctor inspects custom audit file permissions (0644 -> warn)
                 os.chmod(custom_audit, 0o644)
@@ -617,6 +621,18 @@ class TestModularProtectedFiles(unittest.TestCase):
                     agy_tg.main(["--app-dir", str(app_dir), "audit"])
                 self.assertIn("已关闭", buf_aud_off.getvalue())
 
+                buf_aud_off_json = io.StringIO()
+                with contextlib.redirect_stdout(buf_aud_off_json):
+                    rc_aud_off_json = agy_tg.main(
+                        ["--app-dir", str(app_dir), "audit", "--json"]
+                    )
+                self.assertEqual(rc_aud_off_json, 0)
+                aud_off_data = json.loads(buf_aud_off_json.getvalue())
+                self.assertEqual(
+                    aud_off_data,
+                    {"enabled": False, "path": None, "entries": []},
+                )
+
                 buf_doc_off = io.StringIO()
                 with contextlib.redirect_stdout(buf_doc_off):
                     agy_tg.main(["--app-dir", str(app_dir), "doctor", "--no-cli", "--json"])
@@ -627,6 +643,96 @@ class TestModularProtectedFiles(unittest.TestCase):
         finally:
             if old_audit is not None:
                 os.environ["AGY_AUDIT_LOG"] = old_audit
+
+    def test_env_override_audit_path_propagated_to_hook_protection(self) -> None:
+        old_env = {
+            k: os.environ.get(k)
+            for k in (
+                "TELEGRAM_BOT_TOKEN",
+                "ALLOWED_USER_IDS",
+                "AGY_AUDIT_LOG",
+                "AGY_TG_AUDIT_LOG",
+            )
+        }
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                app_dir = Path(tmp) / "app"
+                dotenv_dir = Path(tmp) / "from_dotenv"
+                runtime_dir = Path(tmp) / "from_env"
+                app_dir.mkdir()
+                dotenv_dir.mkdir()
+                runtime_dir.mkdir()
+
+                dotenv_audit = dotenv_dir / "dotenv_audit.jsonl"
+                runtime_audit = runtime_dir / "runtime_audit.jsonl"
+                (app_dir / ".env").write_text(
+                    "TELEGRAM_BOT_TOKEN=123:TEST\n"
+                    "ALLOWED_USER_IDS=42\n"
+                    f"AGY_AUDIT_LOG={dotenv_audit}\n",
+                    encoding="utf-8",
+                )
+
+                # Process env overrides .env
+                os.environ["TELEGRAM_BOT_TOKEN"] = "123:TEST"
+                os.environ["ALLOWED_USER_IDS"] = "42"
+                os.environ["AGY_AUDIT_LOG"] = str(runtime_audit)
+                os.environ.pop("AGY_TG_AUDIT_LOG", None)
+
+                bot = AgyTelegramBot()
+                self.assertEqual(bot.audit_log_path, runtime_audit.resolve())
+
+                cfg = bot.store.get(42)
+                child_env = bot._build_session_env(42, cfg)
+                # Raw AGY_AUDIT_LOG is stripped from child env, while AGY_TG_AUDIT_LOG carries resolved path
+                self.assertNotIn("AGY_AUDIT_LOG", child_env)
+                self.assertEqual(
+                    child_env.get("AGY_TG_AUDIT_LOG"), str(runtime_audit.resolve())
+                )
+
+                # Simulate hook subprocess environment (no AGY_AUDIT_LOG, only AGY_TG_AUDIT_LOG + .env)
+                os.environ.pop("AGY_AUDIT_LOG", None)
+                os.environ["AGY_TG_AUDIT_LOG"] = child_env["AGY_TG_AUDIT_LOG"]
+                for target in (
+                    runtime_audit,
+                    runtime_audit.with_name(runtime_audit.name + ".1"),
+                    runtime_audit.with_name(runtime_audit.name + ".lock"),
+                    dotenv_audit,
+                ):
+                    target.write_text("", encoding="utf-8")
+                    self.assertTrue(
+                        is_protected_file_target(
+                            {"Path": str(target)}, cwd=tmp, app_dir=app_dir
+                        ),
+                        f"Expected protected target when env overrides .env: {target}",
+                    )
+
+                # Unrelated file remains unprotected
+                unrelated = runtime_dir / "notes.md"
+                unrelated.write_text("ok", encoding="utf-8")
+                self.assertFalse(
+                    is_protected_file_target(
+                        {"Path": str(unrelated)}, cwd=tmp, app_dir=app_dir
+                    )
+                )
+
+                # Even when .env explicitly sets AGY_AUDIT_LOG=off, runtime AGY_TG_AUDIT_LOG is still protected
+                (app_dir / ".env").write_text(
+                    "TELEGRAM_BOT_TOKEN=123:TEST\n"
+                    "ALLOWED_USER_IDS=42\n"
+                    "AGY_AUDIT_LOG=off\n",
+                    encoding="utf-8",
+                )
+                self.assertTrue(
+                    is_protected_file_target(
+                        {"Path": str(runtime_audit)}, cwd=tmp, app_dir=app_dir
+                    )
+                )
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 if __name__ == "__main__":
