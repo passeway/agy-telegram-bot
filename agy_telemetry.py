@@ -71,6 +71,17 @@ TRUSTED_SYSTEM_BIN_DIRS = frozenset(
         "/usr/local/sbin",
     }
 )
+TRUSTED_SYSTEM_TARGET_PREFIXES: tuple[str, ...] = (
+    "/bin/",
+    "/usr/bin/",
+    "/sbin/",
+    "/usr/sbin/",
+    "/usr/local/bin/",
+    "/usr/local/sbin/",
+    "/lib/",
+    "/usr/lib/",
+    "/usr/libexec/",
+)
 SAFE_SESSION_BINARIES = frozenset(
     {
         "ls",
@@ -783,8 +794,14 @@ def group_models_by_family(models: list[tuple[str, str]]) -> list[ModelFamily]:
     return result
 
 
+def _is_trusted_resolved_target(resolved: Path) -> bool:
+    """Return True if a fully resolved executable path resides inside trusted system read-only trees."""
+    resolved_str = str(resolved)
+    return resolved_str.startswith(TRUSTED_SYSTEM_TARGET_PREFIXES)
+
+
 def _is_trusted_executable_path(raw_cmd: str) -> bool:
-    """Validate that an absolute command path points to an existing trusted system executable."""
+    """Validate that an absolute command path points to an existing trusted root-owned system executable."""
     if not raw_cmd.startswith("/"):
         return False
     if ".." in raw_cmd.split("/"):
@@ -798,10 +815,11 @@ def _is_trusted_executable_path(raw_cmd: str) -> bool:
         return False
     if not resolved.is_file() or not os.access(resolved, os.X_OK):
         return False
-    if str(resolved.parent) not in TRUSTED_SYSTEM_BIN_DIRS:
+    if not _is_trusted_resolved_target(resolved):
         return False
     try:
-        if resolved.stat().st_mode & 0o022:
+        st = resolved.stat()
+        if st.st_uid != 0 or (st.st_mode & 0o022):
             return False
     except OSError:
         return False

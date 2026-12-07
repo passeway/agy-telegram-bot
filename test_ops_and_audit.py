@@ -826,6 +826,18 @@ class TestModularProtectedFiles(unittest.TestCase):
             "journalctl",
         )
 
+        # System symlink targets (e.g. Ubuntu uutils-coreutils under /usr/lib) are trusted; user/tmp targets are not
+        from agy_telemetry import _is_trusted_resolved_target
+
+        self.assertTrue(
+            _is_trusted_resolved_target(Path("/usr/lib/cargo/bin/coreutils/ls"))
+        )
+        self.assertTrue(_is_trusted_resolved_target(Path("/usr/bin/gnu/ls")))
+        self.assertTrue(_is_trusted_resolved_target(Path("/usr/libexec/coreutils/ls")))
+        self.assertFalse(_is_trusted_resolved_target(Path("/tmp/ls")))
+        self.assertFalse(_is_trusted_resolved_target(Path("/home/runner/.local/bin/ls")))
+        self.assertFalse(_is_trusted_resolved_target(Path("/var/tmp/ls")))
+
     def test_stop_during_delayed_session_start_skips_run_turn_and_closes_session(self) -> None:
         old_token = os.environ.get("TELEGRAM_BOT_TOKEN")
         old_users = os.environ.get("ALLOWED_USER_IDS")
