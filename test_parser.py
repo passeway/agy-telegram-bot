@@ -143,6 +143,26 @@ class TestStreamParser(unittest.TestCase):
 
 
 class TestBotHelpers(unittest.TestCase):
+    def setUp(self) -> None:
+        import bot as bot_mod
+
+        self._iso_tmp = tempfile.TemporaryDirectory()
+        iso_dir = Path(self._iso_tmp.name)
+        self._orig_state_file = bot_mod.STATE_FILE
+        self._orig_audit_file = bot_mod.AUDIT_LOG_FILE
+        self._orig_restart_marker = bot_mod.RESTART_MARKER
+        bot_mod.STATE_FILE = iso_dir / "state.json"
+        bot_mod.AUDIT_LOG_FILE = iso_dir / "approval_audit.jsonl"
+        bot_mod.RESTART_MARKER = iso_dir / ".restart_notify.json"
+
+    def tearDown(self) -> None:
+        import bot as bot_mod
+
+        bot_mod.STATE_FILE = self._orig_state_file
+        bot_mod.AUDIT_LOG_FILE = self._orig_audit_file
+        bot_mod.RESTART_MARKER = self._orig_restart_marker
+        self._iso_tmp.cleanup()
+
     def test_state_store_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state.json"
