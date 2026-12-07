@@ -365,6 +365,7 @@ def _post_approval(
             "tool_args": tool_args,
             "cwd": cwd,
             "conversation_id": conversation_id,
+            "path_env": os.environ.get("PATH", ""),
         },
         ensure_ascii=False,
     ).encode("utf-8")

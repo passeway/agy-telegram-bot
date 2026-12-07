@@ -136,7 +136,7 @@ class TestApprovalAuditLog(unittest.TestCase):
                     bridge.request_telegram_approval(
                         chat_id=42,
                         tool_name="run_command",
-                        tool_args={"CommandLine": "git status"},
+                        tool_args={"CommandLine": "free -h"},
                         cwd="/root",
                     )
                 )
@@ -161,7 +161,7 @@ class TestApprovalAuditLog(unittest.TestCase):
                 res_auto = await bridge.request_telegram_approval(
                     chat_id=42,
                     tool_name="run_command",
-                    tool_args={"CommandLine": "git status"},
+                    tool_args={"CommandLine": "free -h"},
                     cwd="/root",
                 )
                 self.assertEqual(res_auto["decision"], "allow")
@@ -172,7 +172,7 @@ class TestApprovalAuditLog(unittest.TestCase):
             self.assertEqual([e["action"] for e in entries], ["timeout", "session", "session_auto"])
             self.assertEqual([e["decision"] for e in entries], ["deny", "allow", "allow"])
             self.assertEqual(entries[1]["actor_id"], 42)
-            self.assertEqual(entries[1]["allow_key"], "git status")
+            self.assertEqual(entries[1]["allow_key"], "free")
 
 
 class TestDiagnosticsAndCLI(unittest.TestCase):
@@ -747,12 +747,18 @@ class TestModularProtectedFiles(unittest.TestCase):
             "fd -x rm",
             "rg --pre sh pattern",
             "rg --pre=sh pattern",
+            "rg pattern src/",
             "ss -K dst 1.2.3.4",
             "ss -tK",
             "ss --kill",
+            "git diff",
+            "git diff HEAD",
             "git diff --output=/tmp/out.patch",
             "git log --ext-diff",
+            "git status",
             "git status -c core.fsmonitor=evil",
+            "docker ps -a",
+            "gh status",
             "systemctl -H remote status nginx",
             "journalctl --sync",
             "date -s 2020-01-01",
@@ -769,28 +775,54 @@ class TestModularProtectedFiles(unittest.TestCase):
         for cmd in unsafe_cmds:
             self.assertIsNone(
                 approval_command_key(cmd),
-                f"Expected unsafe command rejected from session allowlist: {cmd}",
+                f"Expected unsafe/config-driven command rejected from session allowlist: {cmd}",
             )
 
-        # Untrusted absolute path with a whitelisted basename (/tmp/.../ls) must be rejected
+        # Untrusted absolute path AND PATH-shadowed bare binary (e.g. ~/.local/bin/ls) must both be rejected
         with tempfile.TemporaryDirectory() as tmp:
             fake_ls = Path(tmp) / "ls"
             fake_ls.write_text("#!/bin/sh\necho pwned\n", encoding="utf-8")
             os.chmod(fake_ls, 0o755)
             self.assertIsNone(approval_command_key(f"{fake_ls} -la"))
 
-        # Genuine read-only commands and trusted system binaries remain allowed
-        self.assertEqual(approval_command_key("ls -la"), "ls")
+            shadow_path = f"{tmp}:/usr/bin:/bin"
+            self.assertIsNone(approval_command_key("ls -la", path_env=shadow_path))
+            # Relative or empty PATH entries can execute from cwd -> must be rejected
+            self.assertIsNone(approval_command_key("ls -la", path_env=".:/usr/bin:/bin"))
+            self.assertIsNone(approval_command_key("ls -la", path_env=":/usr/bin:/bin"))
+
+            # Even if "ls" was previously session-allowed on clean PATH, a shadowed PATH must NOT auto-approve
+            bridge = ApprovalBridge(allowed_users={42}, approval_timeout=0.05)
+            bridge.session_allowed_cmds[42].add("ls")
+            prompted: list[str] = []
+
+            async def fake_send(**kwargs: object) -> SimpleNamespace:
+                prompted.append(str(kwargs.get("text") or ""))
+                return SimpleNamespace(message_id=10, edit_text=AsyncMock())
+
+            bridge.bind_bot(SimpleNamespace(send_message=fake_send))
+            res = asyncio.run(
+                bridge.request_telegram_approval(
+                    chat_id=42,
+                    tool_name="run_command",
+                    tool_args={"CommandLine": "ls -la"},
+                    cwd=tmp,
+                    path_env=shadow_path,
+                )
+            )
+            self.assertEqual(res["decision"], "deny")
+            self.assertEqual(len(prompted), 1)
+
+        # Genuine read-only system commands on trusted PATH remain allowed
+        self.assertEqual(approval_command_key("ls -la", path_env="/usr/bin:/bin"), "ls")
         self.assertEqual(approval_command_key("/usr/bin/ls -la"), "ls")
-        self.assertEqual(approval_command_key("rg pattern src/"), "rg")
-        self.assertEqual(approval_command_key("ss -tlnp"), "ss")
-        self.assertEqual(approval_command_key("git diff HEAD"), "git diff")
+        self.assertEqual(approval_command_key("ss -tlnp", path_env="/usr/sbin:/usr/bin:/bin"), "ss")
         self.assertEqual(
-            approval_command_key("systemctl status agy-telegram-bot"),
+            approval_command_key("systemctl status agy-telegram-bot", path_env="/usr/bin:/bin"),
             "systemctl status",
         )
         self.assertEqual(
-            approval_command_key("journalctl -u agy-telegram-bot -n 20"),
+            approval_command_key("journalctl -u agy-telegram-bot -n 20", path_env="/usr/bin:/bin"),
             "journalctl",
         )
 

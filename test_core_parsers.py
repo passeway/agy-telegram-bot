@@ -159,21 +159,17 @@ class TestApprovalCommandKey:
         key = approval_command_key("ls -la")
         assert key == "ls"
 
-    def test_subcommand_allowed(self):
-        key = approval_command_key("git status")
-        assert key == "git status"
-
-    def test_subcommand_with_flag(self):
-        key = approval_command_key("git log --oneline")
-        assert key == "git log"
+    def test_config_driven_git_requires_per_call_approval(self):
+        assert approval_command_key("git status") is None
+        assert approval_command_key("git diff") is None
+        assert approval_command_key("git log --oneline") is None
 
     def test_systemctl_subcommand(self):
         assert approval_command_key("systemctl status nginx") == "systemctl status"
         assert approval_command_key("systemctl restart nginx") is None
 
-    def test_docker_subcommand(self):
-        key = approval_command_key("docker ps -a")
-        assert key == "docker ps"
+    def test_docker_subcommand_requires_per_call_approval(self):
+        assert approval_command_key("docker ps -a") is None
 
     def test_broad_exec_binary_returns_none(self):
         assert approval_command_key("bash script.sh") is None
@@ -218,7 +214,7 @@ class TestApprovalCommandKey:
         assert approval_command_key("docker --context prod rm -f app") is None
         assert approval_command_key("docker rm -f app") is None
         assert approval_command_key("git") is None
-        assert approval_command_key("gh status") == "gh status"
+        assert approval_command_key("gh status") is None
         assert approval_command_key("gh pr merge 1") is None
         assert approval_command_key("gh -R owner/repo repo delete") is None
         assert approval_command_key("journalctl -u agy-telegram-bot -n 20") == "journalctl"

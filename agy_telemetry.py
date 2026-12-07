@@ -74,16 +74,12 @@ TRUSTED_SYSTEM_BIN_DIRS = frozenset(
 SAFE_SESSION_BINARIES = frozenset(
     {
         "ls",
-        "ll",
-        "la",
-        "dir",
         "pwd",
         "whoami",
         "id",
         "groups",
         "uname",
         "uptime",
-        "cal",
         "df",
         "du",
         "free",
@@ -113,7 +109,6 @@ SAFE_SESSION_BINARIES = frozenset(
         "grep",
         "egrep",
         "fgrep",
-        "rg",
         "diff",
         "cmp",
         "md5sum",
@@ -122,23 +117,9 @@ SAFE_SESSION_BINARIES = frozenset(
         "b2sum",
         "cut",
         "tr",
-        "jq",
     }
 )
 SAFE_SESSION_SUBCOMMANDS: dict[str, frozenset[str]] = {
-    "git": frozenset(
-        {
-            "status",
-            "log",
-            "diff",
-            "show",
-            "rev-parse",
-            "ls-files",
-            "describe",
-            "shortlog",
-            "blame",
-        }
-    ),
     "systemctl": frozenset(
         {
             "status",
@@ -150,26 +131,6 @@ SAFE_SESSION_SUBCOMMANDS: dict[str, frozenset[str]] = {
             "show",
         }
     ),
-    "docker": frozenset(
-        {"ps", "images", "logs", "inspect", "stats", "top", "version", "info"}
-    ),
-    "kubectl": frozenset(
-        {
-            "get",
-            "describe",
-            "logs",
-            "top",
-            "version",
-            "cluster-info",
-            "api-resources",
-            "explain",
-        }
-    ),
-    "gh": frozenset({"status"}),
-    "pip": frozenset({"list", "show", "freeze", "check"}),
-    "pip3": frozenset({"list", "show", "freeze", "check"}),
-    "npm": frozenset({"list", "ls", "outdated", "view", "info"}),
-    "agy": frozenset({"models", "usage", "version"}),
 }
 
 
@@ -847,6 +808,32 @@ def _is_trusted_executable_path(raw_cmd: str) -> bool:
     return True
 
 
+def _resolve_trusted_command_path(
+    raw_cmd: str, path_env: str | None = None
+) -> Path | None:
+    """Resolve the exact executable that POSIX PATH lookup would run and verify it is trusted."""
+    if not raw_cmd or "=" in raw_cmd:
+        return None
+    if "/" in raw_cmd:
+        return Path(os.path.normpath(raw_cmd)) if _is_trusted_executable_path(raw_cmd) else None
+
+    effective_path = os.environ.get("PATH", "") if path_env is None else path_env
+    if not effective_path:
+        return None
+
+    for entry in effective_path.split(os.pathsep):
+        # Empty segment or relative PATH entry (e.g. "." or "") can resolve inside cwd -> unsafe
+        if not entry or not entry.startswith("/"):
+            return None
+        candidate = Path(entry) / raw_cmd
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            # First executable hit in PATH is what the shell will run; reject if untrusted
+            if _is_trusted_executable_path(str(candidate)):
+                return candidate
+            return None
+    return None
+
+
 def _has_unsafe_read_only_args(exe_low: str, args: list[str]) -> bool:
     """Reject flags/arguments that write files, mutate state, or spawn external commands."""
     if exe_low == "journalctl":
@@ -864,12 +851,6 @@ def _has_unsafe_read_only_args(exe_low: str, args: list[str]) -> bool:
             )
             for t in args
         )
-    if exe_low == "rg":
-        return any(
-            t in ("--pre", "--pre-glob", "--hostname-bin")
-            or t.startswith(("--pre=", "--pre-glob=", "--hostname-bin="))
-            for t in args
-        )
     if exe_low == "ss":
         for t in args:
             if t == "--kill" or t.startswith("--kill="):
@@ -877,12 +858,6 @@ def _has_unsafe_read_only_args(exe_low: str, args: list[str]) -> bool:
             if t.startswith("-") and not t.startswith("--") and "K" in t[1:]:
                 return True
         return False
-    if exe_low == "git":
-        return any(
-            t in ("--output", "--ext-diff", "--textconv", "--exec", "-c", "--config")
-            or t.startswith(("--output=", "--exec=", "--config="))
-            for t in args
-        )
     if exe_low == "systemctl":
         return any(
             t in ("-H", "--host", "-M", "--machine")
@@ -892,8 +867,13 @@ def _has_unsafe_read_only_args(exe_low: str, args: list[str]) -> bool:
     return False
 
 
-def approval_command_key(command: str, bypass_sandbox: bool = False) -> str | None:
-    """Return a session-allowlist key ONLY for strictly read-only/diagnostic commands; None forces per-call approval."""
+def approval_command_key(
+    command: str,
+    bypass_sandbox: bool = False,
+    *,
+    path_env: str | None = None,
+) -> str | None:
+    """Return a session-allowlist key ONLY for strictly read-only system commands; None forces per-call approval."""
     text = (command or "").strip()
     if not text or bypass_sandbox or SHELL_META_RE.search(text):
         return None
@@ -904,11 +884,10 @@ def approval_command_key(command: str, bypass_sandbox: bool = False) -> str | No
     if not tokens:
         return None
     raw_cmd = tokens[0]
-    if "/" in raw_cmd:
-        if not _is_trusted_executable_path(raw_cmd):
-            return None
-    exe = Path(raw_cmd).name
-    exe_low = exe.lower()
+    resolved_exec = _resolve_trusted_command_path(raw_cmd, path_env=path_env)
+    if resolved_exec is None:
+        return None
+    exe_low = resolved_exec.name.lower()
     if not exe_low:
         return None
     args = tokens[1:]

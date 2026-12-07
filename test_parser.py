@@ -358,7 +358,7 @@ class TestBotHelpers(unittest.TestCase):
     def test_approval_command_key(self) -> None:
         self.assertEqual(approval_command_key("free -h"), "free")
         self.assertEqual(approval_command_key("/usr/bin/df -h"), "df")
-        self.assertEqual(approval_command_key("git status -s"), "git status")
+        self.assertIsNone(approval_command_key("git status -s"))
         self.assertEqual(approval_command_key("systemctl status agy-telegram-bot"), "systemctl status")
         self.assertIsNone(approval_command_key("free -h && rm -rf /tmp/x"))
         self.assertIsNone(approval_command_key("df -h | grep /"))

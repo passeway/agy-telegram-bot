@@ -276,6 +276,7 @@ class ApprovalBridge:
                 )
                 return
 
+            raw_path_env = data.get("path_env")
             decision = await self.request_telegram_approval(
                 chat_id=chat_id,
                 tool_name=str(data.get("tool_name") or "run_command"),
@@ -285,6 +286,7 @@ class ApprovalBridge:
                     else {}
                 ),
                 cwd=str(data.get("cwd") or ""),
+                path_env=raw_path_env if isinstance(raw_path_env, str) else None,
             )
             await self._send_http_json(writer, 200, "OK", decision)
         except Exception as exc:
@@ -311,6 +313,7 @@ class ApprovalBridge:
         tool_name: str,
         tool_args: dict[str, Any],
         cwd: str,
+        path_env: str | None = None,
     ) -> dict[str, str]:
         is_file_edit = tool_name in ("write_file", "edit_file")
         if is_file_edit:
@@ -339,7 +342,11 @@ class ApprovalBridge:
                 tool_args.get("BypassSandbox") or tool_args.get("bypassSandbox")
             )
             display_cmd = command or json.dumps(tool_args, ensure_ascii=False)[:400]
-            allow_key = approval_command_key(command, bypass_sandbox=bypass_sandbox)
+            allow_key = approval_command_key(
+                command,
+                bypass_sandbox=bypass_sandbox,
+                path_env=path_env,
+            )
             card_title = "▎<b>请求授权执行命令</b>"
 
         if allow_key and allow_key in self.session_allowed_cmds.get(chat_id, set()):
