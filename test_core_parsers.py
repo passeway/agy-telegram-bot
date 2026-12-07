@@ -141,6 +141,9 @@ class TestStreamState:
         assert s.has_turn_activity is False
         s.feed_line('{"event":"init","init":{"conversation_id":"conv-1"}}')
         s.feed_line('{"event":"step_update","step_update":{"step_type":"user_input","state":"DONE"}}')
+        s.feed_line('{"event":"step_update","step_update":{"step_type":"system_message","state":"DONE"}}')
+        s.feed_line('{"event":"step_update","step_update":{"step_type":"ephemeral_message","state":"DONE"}}')
+        assert s.tool_history == []
         assert s.has_turn_activity is False
         s.feed_line('{"event":"step_update","step_update":{"step_type":"run_command","state":"ACTIVE"}}')
         assert s.has_turn_activity is True

@@ -130,7 +130,13 @@ class StreamState:
                     changed = True
                 return changed
 
-            if step_type and step_type not in ("user_input", "system", "thinking"):
+            if step_type and step_type not in (
+                "user_input",
+                "system",
+                "system_message",
+                "ephemeral_message",
+                "thinking",
+            ):
                 tool_label = (
                     step.get("tool_name")
                     or step.get("tool")
