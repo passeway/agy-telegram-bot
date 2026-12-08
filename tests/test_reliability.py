@@ -1046,9 +1046,15 @@ class TestReliabilityHardening(unittest.TestCase):
             # agy session was only invoked once (never re-run for redelivery)
             self.assertEqual(fake_session.send_turn.await_count, 1)
 
-            # Pre-turn flush error inside _run_single_prompt must not leak typing_task or break new turn
+            # Pre-turn background flush must NOT block new turn even if redelivery is slow/failing
             bot._undelivered_replies[42].append("旧回复")
-            bot._deliver_undelivered_for_chat = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+            redelivery_gate = asyncio.Event()
+
+            async def _blocked_redelivery(_cid: int, bot: object = None) -> int:
+                await redelivery_gate.wait()
+                raise RuntimeError("boom")
+
+            bot._deliver_undelivered_for_chat = AsyncMock(side_effect=_blocked_redelivery)  # type: ignore[method-assign]
             reader2 = asyncio.StreamReader()
             reader2.feed_data('{"event":"result","result":"新任务正常完成"}\n'.encode("utf-8"))
             reader2.feed_eof()
@@ -1066,8 +1072,50 @@ class TestReliabilityHardening(unittest.TestCase):
                 delivered_final.append(txt)
 
             bot.send_final_reply = _cap_final  # type: ignore[method-assign]
-            await bot._run_single_prompt(42, update, context, "next-turn")
+            await asyncio.wait_for(
+                bot._run_single_prompt(42, update, context, "next-turn"),
+                timeout=1.0,
+            )
             self.assertEqual(delivered_final, ["新任务正常完成"])
+            redelivery_gate.set()
+            for task in list(bot._redelivery_tasks.values()):
+                task.cancel()
+            bot._redelivery_tasks.clear()
+
+            # Full buffer [A,B,C,D,E] + concurrent append F while A is sending -> delivers A,B,C,D,E,F (B never dropped!)
+            bot2 = AgyTelegramBot()
+            for item in ("A", "B", "C", "D", "E"):
+                bot2._undelivered_replies[42].append(item)
+            sent_order: list[str] = []
+            appended_f = [False]
+
+            async def _send_full_race(chat_id: int, text: str, **_kwargs: object) -> None:
+                body = text.splitlines()[-1]
+                if body == "A" and not appended_f[0]:
+                    appended_f[0] = True
+                    bot2._undelivered_replies[42].append("F")
+                sent_order.append(body)
+
+            race_bot = SimpleNamespace(send_message=AsyncMock(side_effect=_send_full_race))
+            delivered_cnt = await bot2._deliver_undelivered_for_chat(42, bot=race_bot)
+            self.assertEqual(delivered_cnt, 6)
+            self.assertEqual(sent_order, ["A", "B", "C", "D", "E", "F"])
+            self.assertNotIn(42, bot2._undelivered_replies)
+
+            # Full buffer [A,B,C,D,E] + append F while A FAILS -> retains newest 5 [B,C,D,E,F] without evicting F
+            for item in ("A", "B", "C", "D", "E"):
+                bot2._undelivered_replies[42].append(item)
+
+            async def _fail_a_after_f(chat_id: int, text: str, **_kwargs: object) -> None:
+                bot2._undelivered_replies[42].append("F")
+                raise TelegramError("Still down")
+
+            fail_bot = SimpleNamespace(send_message=AsyncMock(side_effect=_fail_a_after_f))
+            delivered_fail = await bot2._deliver_undelivered_for_chat(42, bot=fail_bot)
+            self.assertEqual(delivered_fail, 0)
+            self.assertEqual(
+                list(bot2._undelivered_replies[42]), ["B", "C", "D", "E", "F"]
+            )
 
         asyncio.run(_run())
 

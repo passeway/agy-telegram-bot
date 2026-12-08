@@ -610,14 +610,7 @@ class AgyTelegramBot(
 
         try:
             if self._undelivered_replies.get(chat_id):
-                try:
-                    await self._deliver_undelivered_for_chat(chat_id, bot=context.bot)
-                except Exception as exc:
-                    logger.warning(
-                        "Pre-turn undelivered reply flush failed for chat=%s: %s",
-                        chat_id,
-                        exc,
-                    )
+                self._schedule_redelivery(chat_id, bot=context.bot, immediate=True)
             async def _abort_if_cancelled() -> bool:
                 if chat_id in self.cancelled_chats or self._shutting_down:
                     await self._close_session(chat_id)
@@ -904,17 +897,17 @@ class AgyTelegramBot(
                 return 0
             delivered = 0
             while q:
-                text = q[0]
+                text = q.popleft()
                 payload = f"📬 **补发此前未送达的回复**\n\n{text}"
                 try:
                     await self._send_direct_md(tg_bot, chat_id, payload)
                 except TelegramError as exc:
+                    if q.maxlen is None or len(q) < q.maxlen:
+                        q.appendleft(text)
                     logger.debug(
                         "Deferred redelivery still failing for chat=%s: %s", chat_id, exc
                     )
                     break
-                if q:
-                    q.popleft()
                 delivered += 1
             if not q:
                 self._undelivered_replies.pop(chat_id, None)
@@ -926,25 +919,33 @@ class AgyTelegramBot(
             total += await self._deliver_undelivered_for_chat(chat_id)
         return total
 
-    def _record_undelivered_reply(
-        self, chat_id: int, text: str, bot: Any | None = None
+    def _schedule_redelivery(
+        self, chat_id: int, bot: Any | None = None, *, immediate: bool = False
     ) -> None:
-        if not text:
-            return
-        self._undelivered_replies[chat_id].append(text)
-        if self._shutting_down:
+        if self._shutting_down or not self._undelivered_replies.get(chat_id):
             return
         existing = self._redelivery_tasks.get(chat_id)
         if existing and not existing.done():
-            return
+            if not immediate or self._redelivery_locks[chat_id].locked():
+                return
+            existing.cancel()
+
+        delays = (0.0, 5.0, 15.0, 30.0) if immediate else (5.0, 15.0, 30.0)
 
         async def _retry_loop() -> None:
             try:
-                for delay in (5.0, 15.0, 30.0):
-                    await asyncio.sleep(delay)
+                for delay in delays:
+                    if delay > 0:
+                        await asyncio.sleep(delay)
                     if self._shutting_down or not self._undelivered_replies.get(chat_id):
                         return
-                    await self._deliver_undelivered_for_chat(chat_id, bot=bot)
+                    try:
+                        await self._deliver_undelivered_for_chat(chat_id, bot=bot)
+                    except Exception as exc:
+                        logger.warning(
+                            "Background redelivery error for chat=%s: %s", chat_id, exc
+                        )
+                        return
                     if not self._undelivered_replies.get(chat_id):
                         return
             except asyncio.CancelledError:
@@ -961,6 +962,14 @@ class AgyTelegramBot(
                 self._redelivery_tasks.pop(chat_id, None)
 
         task.add_done_callback(_cleanup)
+
+    def _record_undelivered_reply(
+        self, chat_id: int, text: str, bot: Any | None = None
+    ) -> None:
+        if not text:
+            return
+        self._undelivered_replies[chat_id].append(text)
+        self._schedule_redelivery(chat_id, bot=bot, immediate=False)
 
     # ---------------- Hot Restart & Application Lifecycle ----------------
 
