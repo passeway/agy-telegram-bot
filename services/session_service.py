@@ -24,6 +24,14 @@ from session_runtime import PersistentSession
 
 logger = logging.getLogger("agy-telegram-bot")
 
+
+class WorkdirNotFoundError(NotADirectoryError):
+    """Raised when a chat's configured working directory does not exist."""
+
+    def __init__(self, workdir: str) -> None:
+        self.workdir = workdir
+        super().__init__(f"Configured workdir does not exist: {workdir}")
+
 _BOT_PRIVATE_ENV_KEYS: frozenset[str] = frozenset(
     {
         "TELEGRAM_BOT_TOKEN",
@@ -125,7 +133,10 @@ class SessionServiceMixin:
     async def _start_session(
         self: Any, chat_id: int, cfg: ChatConfig
     ) -> PersistentSession:
-        workdir = cfg.workdir if Path(cfg.workdir).is_dir() else str(Path.home())
+        workdir_path = Path(cfg.workdir)
+        if not workdir_path.is_dir():
+            raise WorkdirNotFoundError(cfg.workdir)
+        workdir = str(workdir_path)
         cmd = self.build_agy_cmd(cfg)
         env = self._build_session_env(chat_id, cfg)
 
@@ -259,6 +270,9 @@ class SessionServiceMixin:
                 await asyncio.sleep(60)
                 self.approval_bridge.cleanup_stale(max_age_secs=300.0)
                 await self._reap_idle_sessions()
+                flush_undelivered = getattr(self, "_flush_all_undelivered_replies", None)
+                if callable(flush_undelivered):
+                    await flush_undelivered()
                 now = time.monotonic()
                 if (now - last_upload_cleanup) >= 86400:
                     await asyncio.to_thread(self._cleanup_old_uploads)

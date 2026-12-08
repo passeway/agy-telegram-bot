@@ -24,7 +24,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -79,7 +79,7 @@ from handlers import (
     _MediaGroupBatch,
     _QueuedTurn,
 )
-from services import SessionServiceMixin, _BOT_PRIVATE_ENV_KEYS
+from services import SessionServiceMixin, WorkdirNotFoundError, _BOT_PRIVATE_ENV_KEYS
 from session_runtime import (
     MAX_UPLOAD_BYTES,
     BotStateStore,
@@ -295,6 +295,11 @@ class AgyTelegramBot(
         self._prewarm_sem: asyncio.Semaphore = asyncio.Semaphore(3)
         self._subcmd_sem: asyncio.Semaphore = asyncio.Semaphore(3)
         self._media_groups: dict[tuple[int, str], _MediaGroupBatch] = {}
+        self._cancelled_media_groups: dict[tuple[int, str], float] = {}
+        self._undelivered_replies: dict[int, deque[str]] = defaultdict(
+            lambda: deque(maxlen=5)
+        )
+        self._redelivery_tasks: dict[int, asyncio.Task[None]] = {}
         self.pending_queues: dict[int, deque[_QueuedTurn]] = defaultdict(deque)
         self._pending_cleanup_task: asyncio.Task[None] | None = None
         self._shutting_down: bool = False
@@ -580,6 +585,9 @@ class AgyTelegramBot(
         is_compact = prompt.lstrip().startswith("/compact")
         was_cancelled = False
 
+        if self._undelivered_replies.get(chat_id):
+            await self._deliver_undelivered_for_chat(chat_id, bot=context.bot)
+
         try:
             async def _abort_if_cancelled() -> bool:
                 if chat_id in self.cancelled_chats or self._shutting_down:
@@ -591,7 +599,7 @@ class AgyTelegramBot(
                     return True
                 return False
 
-            pre_compact_checkpoints: int = 0
+            pre_compact_checkpoints: int | None = None
             if is_compact:
                 if cfg.conversation_id:
                     pre_stats = await asyncio.to_thread(
@@ -715,7 +723,8 @@ class AgyTelegramBot(
                             read_context_stats, cfg.conversation_id
                         )
                     new_transcript_checkpoint = bool(
-                        ctx_stats
+                        pre_compact_checkpoints is not None
+                        and ctx_stats is not None
                         and ctx_stats.compacted_after_last_call
                         and ctx_stats.checkpoints > pre_compact_checkpoints
                     )
@@ -775,12 +784,21 @@ class AgyTelegramBot(
                 await self.send_final_reply(update, status_msg_box[0], final_text)
             except TelegramError as exc:
                 logger.error(
-                    "Failed to deliver final reply for chat=%s after completed turn: %s",
+                    "Failed to deliver final reply for chat=%s after completed turn: %s; buffering for redelivery.",
                     chat_id,
                     exc,
                 )
+                self._record_undelivered_reply(chat_id, final_text, bot=context.bot)
             return False
 
+        except WorkdirNotFoundError as exc:
+            with suppress(TelegramError):
+                await self.send_final_reply(
+                    update,
+                    status_msg_box[0],
+                    f"❌ **当前工作目录不存在**\n\n> 目录 `{exc.workdir}` 已被删除或不可访问，为避免误操作其他位置已拒绝启动会话；请先发送 `/cd <有效目录>` 切换后再试。",
+                )
+            return False
         except asyncio.TimeoutError:
             mins = self.turn_idle_timeout / 60.0
             logger.warning(
@@ -819,6 +837,98 @@ class AgyTelegramBot(
             stop_typing.set()
             typing_task.cancel()
             _ = was_cancelled
+
+    # ---------------- Undelivered Final Reply Recovery ----------------
+
+    async def _send_direct_md(self, bot: Any, chat_id: int, text: str) -> None:
+        """Send markdown text directly via bot.send_message with HTML->plain fallback."""
+        for chunk in split_markdown_chunks(text):
+            rendered = markdown_to_telegram_html(chunk)
+            if rendered and len(rendered) <= 4096:
+                try:
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=rendered,
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                    )
+                    continue
+                except BadRequest:
+                    pass
+            await bot.send_message(
+                chat_id=chat_id,
+                text=chunk[:4090],
+                disable_web_page_preview=True,
+            )
+
+    async def _deliver_undelivered_for_chat(
+        self, chat_id: int, bot: Any | None = None
+    ) -> int:
+        """Attempt to deliver buffered final replies for chat_id without re-running agy."""
+        q = self._undelivered_replies.get(chat_id)
+        if not q:
+            return 0
+        tg_bot = bot or (self._bot_app.bot if self._bot_app is not None else None)
+        if tg_bot is None or not callable(getattr(tg_bot, "send_message", None)):
+            return 0
+        delivered = 0
+        while q:
+            text = q[0]
+            payload = f"📬 **补发此前未送达的回复**\n\n{text}"
+            try:
+                await self._send_direct_md(tg_bot, chat_id, payload)
+            except TelegramError as exc:
+                logger.debug(
+                    "Deferred redelivery still failing for chat=%s: %s", chat_id, exc
+                )
+                break
+            q.popleft()
+            delivered += 1
+        if not q:
+            self._undelivered_replies.pop(chat_id, None)
+        return delivered
+
+    async def _flush_all_undelivered_replies(self) -> int:
+        total = 0
+        for chat_id in list(self._undelivered_replies.keys()):
+            total += await self._deliver_undelivered_for_chat(chat_id)
+        return total
+
+    def _record_undelivered_reply(
+        self, chat_id: int, text: str, bot: Any | None = None
+    ) -> None:
+        if not text:
+            return
+        self._undelivered_replies[chat_id].append(text)
+        if self._shutting_down:
+            return
+        existing = self._redelivery_tasks.get(chat_id)
+        if existing and not existing.done():
+            return
+
+        async def _retry_loop() -> None:
+            try:
+                for delay in (5.0, 15.0, 30.0):
+                    await asyncio.sleep(delay)
+                    if self._shutting_down or not self._undelivered_replies.get(chat_id):
+                        return
+                    await self._deliver_undelivered_for_chat(chat_id, bot=bot)
+                    if not self._undelivered_replies.get(chat_id):
+                        return
+            except asyncio.CancelledError:
+                return
+
+        try:
+            task = asyncio.create_task(_retry_loop())
+        except RuntimeError:
+            return
+        self._redelivery_tasks[chat_id] = task
+
+        def _cleanup(done_task: asyncio.Task[None]) -> None:
+            if self._redelivery_tasks.get(chat_id) is done_task:
+                self._redelivery_tasks.pop(chat_id, None)
+
+        task.add_done_callback(_cleanup)
 
     # ---------------- Hot Restart & Application Lifecycle ----------------
 
@@ -1031,6 +1141,10 @@ class AgyTelegramBot(
             if not task.done():
                 task.cancel()
         self._prewarm_tasks.clear()
+        for task in list(self._redelivery_tasks.values()):
+            if not task.done():
+                task.cancel()
+        self._redelivery_tasks.clear()
         for batch in list(self._media_groups.values()):
             if batch.flush_task and not batch.flush_task.done():
                 batch.flush_task.cancel()

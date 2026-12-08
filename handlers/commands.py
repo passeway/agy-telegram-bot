@@ -76,6 +76,7 @@ class CommandHandlersMixin:
         if await self._reject_if_running(update, chat_id):
             return
         await self._clear_chat_queue(chat_id)
+        self._cancel_chat_media_groups(chat_id)
         self.approval_bridge.clear_session_allowlist(chat_id)
         cfg = self.store.get(chat_id)
         cfg.conversation_id = None
@@ -90,12 +91,18 @@ class CommandHandlersMixin:
             return
         chat_id = update.effective_chat.id
         cleared_q = await self._clear_chat_queue(chat_id, reason="🛑 已随 /stop 取消排队")
+        cleared_media = self._cancel_chat_media_groups(chat_id)
         await self.approval_bridge.cancel_for_chat(chat_id)
         session = self.sessions.get(chat_id)
         if chat_id not in self.running_chats:
+            parts: list[str] = []
             if cleared_q:
+                parts.append(f"清空 {cleared_q} 条待办排队消息")
+            if cleared_media:
+                parts.append(f"取消 {cleared_media} 组待处理媒体附件")
+            if parts:
                 await update.effective_message.reply_text(
-                    f"🛑 已清空 {cleared_q} 条待办排队消息。"
+                    f"🛑 已{'并'.join(parts)}。"
                 )
             else:
                 await update.effective_message.reply_text("当前没有正在运行的任务。")
@@ -116,7 +123,12 @@ class CommandHandlersMixin:
                         pass
 
             asyncio.create_task(_force_kill_if_stuck())
-        q_note = f"（同时清空 {cleared_q} 条排队消息）" if cleared_q else ""
+        extra_notes: list[str] = []
+        if cleared_q:
+            extra_notes.append(f"清空 {cleared_q} 条排队消息")
+        if cleared_media:
+            extra_notes.append(f"取消 {cleared_media} 组待处理媒体附件")
+        q_note = f"（同时{'、'.join(extra_notes)}）" if extra_notes else ""
         await update.effective_message.reply_text(
             f"🛑 已发送中断信号，正在停止当前任务{q_note}..."
         )

@@ -16,6 +16,7 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 
 from agy_telemetry import _h, approval_command_key
+from approval_hook import extract_file_target_path
 from audit_log import ApprovalAuditLog
 from session_runtime import PendingApproval
 
@@ -317,16 +318,24 @@ class ApprovalBridge:
     ) -> dict[str, str]:
         is_file_edit = tool_name in ("write_file", "edit_file")
         if is_file_edit:
-            target_path = str(
-                tool_args.get("Path")
-                or tool_args.get("path")
-                or tool_args.get("TargetFile")
-                or ""
-            ).strip()
+            target_path = extract_file_target_path(tool_args)
+            if not target_path:
+                reason = "Unable to identify target file path for approval; denied fail-closed."
+                self._record_audit(
+                    chat_id=chat_id,
+                    decision="deny",
+                    action="missing_target_path",
+                    tool_name=tool_name,
+                    target=f"[{tool_name}] <unknown-path>",
+                    cwd=cwd,
+                    bypass_sandbox=False,
+                    reason=reason,
+                )
+                return {"decision": "deny", "reason": reason}
             command = ""
             summary = f"{tool_name} 修改受控安全文件"
             bypass_sandbox = False
-            display_cmd = f"[{tool_name}] {target_path or json.dumps(tool_args, ensure_ascii=False)[:300]}"
+            display_cmd = f"[{tool_name}] {target_path}"
             allow_key = None
             card_title = "▎<b>请求授权修改受控文件</b>"
         else:

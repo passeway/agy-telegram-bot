@@ -67,6 +67,7 @@ class _MediaGroupBatch:
     in_flight: int = 0
     flush_task: asyncio.Task[None] | None = None
     rejected_busy: bool = False
+    cancelled: bool = False
 
 
 class MessagingMixin:
@@ -389,13 +390,31 @@ class MessagingMixin:
                 ]
             ]
         )
-        item.notice_msg = await self._reply_html_card(
-            update,
-            f"📥 <b>已加入待办队列</b>（第 <b>{pos}</b> 条）\n\n"
-            f"<blockquote><code>{_h(short_preview)}</code></blockquote>\n\n"
-            "<i>当前任务结束后将自动接着执行</i>",
-            reply_markup=markup,
-        )
+        try:
+            item.notice_msg = await self._reply_html_card(
+                update,
+                f"📥 <b>已加入待办队列</b>（第 <b>{pos}</b> 条）\n\n"
+                f"<blockquote><code>{_h(short_preview)}</code></blockquote>\n\n"
+                "<i>当前任务结束后将自动接着执行</i>",
+                reply_markup=markup,
+            )
+        except TelegramError as exc:
+            if not item.retired:
+                with suppress(ValueError):
+                    q.remove(item)
+                item.retired = True
+                logger.warning(
+                    "Queue notice delivery failed for chat=%s (%s); rolled back unstarted queued prompt.",
+                    chat_id,
+                    exc,
+                )
+            else:
+                logger.warning(
+                    "Queue notice delivery failed for chat=%s (%s), but queued prompt was already popped for execution.",
+                    chat_id,
+                    exc,
+                )
+            return
         if item.retired:
             await self._retire_queue_notice(
                 item.notice_msg, fallback_text=item.retire_fallback
@@ -463,13 +482,36 @@ class MessagingMixin:
             return
         await self.execute_prompt(update, context, prompt)
 
+    def _cancel_chat_media_groups(self: Any, chat_id: int) -> int:
+        """Cancel all pending/downloading media-group batches for chat_id and block late arrivals."""
+        cancelled_registry = getattr(self, "_cancelled_media_groups", None)
+        if cancelled_registry is None:
+            cancelled_registry = {}
+            self._cancelled_media_groups = cancelled_registry
+        now = time.monotonic()
+        cancelled_count = 0
+        for key, batch in list(self._media_groups.items()):
+            if key[0] != chat_id:
+                continue
+            was_active = not batch.rejected_busy and not batch.cancelled
+            batch.cancelled = True
+            cancelled_registry[key] = now
+            if batch.flush_task and not batch.flush_task.done():
+                batch.flush_task.cancel()
+            batch.flush_task = None
+            if batch.in_flight <= 0:
+                self._media_groups.pop(key, None)
+            if was_active:
+                cancelled_count += 1
+        return cancelled_count
+
     async def _flush_media_group(self: Any, chat_id: int, group_id: str) -> None:
         try:
             await asyncio.sleep(self._get_media_group_debounce())
         except asyncio.CancelledError:
             return
         batch = self._media_groups.pop((chat_id, group_id), None)
-        if not batch or batch.rejected_busy or not batch.paths:
+        if not batch or batch.cancelled or batch.rejected_busy or not batch.paths:
             return
         combined_caption = " ".join(batch.captions).strip()
         if len(batch.paths) == 1:
@@ -509,7 +551,17 @@ class MessagingMixin:
 
         if group_id:
             key = (chat_id, str(group_id))
+            cancelled_registry = getattr(self, "_cancelled_media_groups", None)
+            if cancelled_registry:
+                now_ts = time.monotonic()
+                for ckey, ts in list(cancelled_registry.items()):
+                    if (now_ts - ts) > 60.0:
+                        cancelled_registry.pop(ckey, None)
+                if key in cancelled_registry:
+                    return
             batch = self._media_groups.get(key)
+            if batch is not None and batch.cancelled:
+                return
             if queue_full:
                 if batch is None:
                     err_batch = _MediaGroupBatch(
@@ -628,7 +680,9 @@ class MessagingMixin:
             if batch_ref is not None and group_id:
                 batch_ref.in_flight = max(0, batch_ref.in_flight - 1)
                 if batch_ref.in_flight == 0:
-                    if batch_ref.paths:
+                    if batch_ref.cancelled:
+                        self._media_groups.pop((chat_id, str(group_id)), None)
+                    elif batch_ref.paths and not batch_ref.rejected_busy:
                         batch_ref.flush_task = asyncio.create_task(
                             self._flush_media_group(chat_id, str(group_id))
                         )

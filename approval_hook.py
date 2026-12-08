@@ -188,6 +188,28 @@ def emit(payload: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+FILE_TARGET_PATH_KEYS: tuple[str, ...] = (
+    "Path",
+    "path",
+    "TargetFile",
+    "file_path",
+    "FilePath",
+    "target_path",
+    "Destination",
+)
+
+
+def extract_file_target_path(tool_args: dict[str, Any]) -> str:
+    """Extract target file path consistently for both hook protection and Telegram approval cards."""
+    if not isinstance(tool_args, dict):
+        return ""
+    for key in FILE_TARGET_PATH_KEYS:
+        val = tool_args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
 def is_protected_file_target(
     tool_args: dict[str, Any],
     cwd: str,
@@ -195,16 +217,7 @@ def is_protected_file_target(
     home_dir: Path | None = None,
 ) -> bool:
     """Return True if a write_file/edit_file call targets a security-critical config, runtime, or launcher file."""
-    raw_path = str(
-        tool_args.get("Path")
-        or tool_args.get("path")
-        or tool_args.get("TargetFile")
-        or tool_args.get("file_path")
-        or tool_args.get("FilePath")
-        or tool_args.get("target_path")
-        or tool_args.get("Destination")
-        or ""
-    ).strip()
+    raw_path = extract_file_target_path(tool_args)
     if not raw_path:
         # Fail-closed: if a write/edit tool payload omits or renames its path field, require approval.
         return True

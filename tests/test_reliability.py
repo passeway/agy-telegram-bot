@@ -813,6 +813,277 @@ class TestReliabilityHardening(unittest.TestCase):
         bot.execute_prompt.assert_not_awaited()
         group_upd.effective_message.reply_text.assert_not_awaited()
 
+    def test_stop_cancels_pending_and_inflight_media_groups(self) -> None:
+        old_upload_dir = bot_mod.UPLOAD_DIR
+        old_debounce = bot_mod.MEDIA_GROUP_DEBOUNCE_SECS
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                bot_mod.UPLOAD_DIR = Path(tmp) / "uploads"
+                bot_mod.MEDIA_GROUP_DEBOUNCE_SECS = 0.08
+                bot = AgyTelegramBot()
+                bot.execute_prompt = AsyncMock()  # type: ignore[method-assign]
+
+                async def _run() -> None:
+                    download_gate = asyncio.Event()
+
+                    async def _slow_get_file() -> object:
+                        async def _dl(custom_path: str) -> None:
+                            await download_gate.wait()
+                            Path(custom_path).write_bytes(b"img")
+
+                        return SimpleNamespace(download_to_drive=_dl)
+
+                    owner = SimpleNamespace(id=42, username="owner")
+                    priv_chat = SimpleNamespace(id=42, type="private")
+                    p1_msg = SimpleNamespace(
+                        message_id=301,
+                        media_group_id="album-cancel-1",
+                        document=None,
+                        photo=[SimpleNamespace(get_file=_slow_get_file)],
+                        caption="分析图片",
+                        reply_text=AsyncMock(),
+                    )
+                    p1_upd = SimpleNamespace(
+                        effective_user=owner,
+                        effective_chat=priv_chat,
+                        effective_message=p1_msg,
+                    )
+                    # Start downloading photo 1 (stays in-flight while /stop arrives)
+                    dl_task = asyncio.create_task(bot.on_media(p1_upd, SimpleNamespace()))
+                    await asyncio.sleep(0.02)
+
+                    stop_msg = SimpleNamespace(reply_text=AsyncMock())
+                    stop_upd = SimpleNamespace(
+                        effective_user=owner,
+                        effective_chat=priv_chat,
+                        effective_message=stop_msg,
+                    )
+                    await bot.cmd_stop(stop_upd, SimpleNamespace())
+                    stop_reply = stop_msg.reply_text.call_args.args[0]
+                    self.assertIn("取消 1 组待处理媒体附件", stop_reply)
+                    self.assertNotIn("没有正在运行的任务", stop_reply)
+
+                    # Finish photo 1 download AND receive late photo 2 in same cancelled group
+                    download_gate.set()
+                    await dl_task
+
+                    p2_msg = SimpleNamespace(
+                        message_id=302,
+                        media_group_id="album-cancel-1",
+                        document=None,
+                        photo=[SimpleNamespace(get_file=_slow_get_file)],
+                        caption="",
+                        reply_text=AsyncMock(),
+                    )
+                    p2_upd = SimpleNamespace(
+                        effective_user=owner,
+                        effective_chat=priv_chat,
+                        effective_message=p2_msg,
+                    )
+                    await bot.on_media(p2_upd, SimpleNamespace())
+                    await asyncio.sleep(0.15)
+                    bot.execute_prompt.assert_not_awaited()
+
+                asyncio.run(_run())
+        finally:
+            bot_mod.UPLOAD_DIR = old_upload_dir
+            bot_mod.MEDIA_GROUP_DEBOUNCE_SECS = old_debounce
+
+    def test_missing_workdir_refuses_start_instead_of_home_fallback(self) -> None:
+        from services import WorkdirNotFoundError
+
+        bot = AgyTelegramBot()
+        missing_dir = "/nonexistent/agy-deleted-workdir-xyz"
+        cfg = bot.store.get(42)
+        cfg.workdir = missing_dir
+        bot.store.save()
+
+        async def _run() -> None:
+            with patch("services.session_service.asyncio.create_subprocess_exec") as mock_exec:
+                with self.assertRaises(WorkdirNotFoundError):
+                    await bot._start_session(42, cfg)
+                mock_exec.assert_not_called()
+
+            sent: list[str] = []
+
+            async def fake_send_final(_upd: object, _msg: object, text: str) -> None:
+                sent.append(text)
+
+            bot.send_final_reply = fake_send_final  # type: ignore[method-assign]
+            update = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=42, type="private"),
+                effective_message=SimpleNamespace(reply_text=AsyncMock()),
+            )
+            context = SimpleNamespace(bot=SimpleNamespace(send_chat_action=AsyncMock()))
+            await bot._run_single_prompt(42, update, context, "hello")
+            self.assertEqual(len(sent), 1)
+            self.assertIn("当前工作目录不存在", sent[0])
+            self.assertIn(missing_dir, sent[0])
+
+        asyncio.run(_run())
+
+    def test_queue_notice_failure_rolls_back_unpopped_item_and_handles_popped_race(self) -> None:
+        bot = AgyTelegramBot()
+
+        async def _run() -> None:
+            update = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=42, type="private"),
+                effective_message=SimpleNamespace(reply_text=AsyncMock()),
+            )
+            ctx = SimpleNamespace()
+
+            # Case A: Notice fails before runner pops item -> item rolled back from queue
+            bot._reply_html_card = AsyncMock(side_effect=TelegramError("Timeout"))  # type: ignore[method-assign]
+            await bot._enqueue_busy_prompt(42, update, ctx, "first task")
+            self.assertEqual(len(bot.pending_queues[42]), 0)
+
+            # Case B: Runner pops item while notice is awaiting and then notice fails -> no crash, stays retired
+            async def _pop_then_fail(*_args: object, **_kwargs: object) -> None:
+                popped = bot.pending_queues[42].popleft()
+                popped.retired = True
+                raise TelegramError("Timeout after pop")
+
+            bot._reply_html_card = AsyncMock(side_effect=_pop_then_fail)  # type: ignore[method-assign]
+            await bot._enqueue_busy_prompt(42, update, ctx, "second task")
+            self.assertEqual(len(bot.pending_queues[42]), 0)
+
+        asyncio.run(_run())
+
+    def test_undelivered_final_reply_buffered_and_redelivered_without_rerunning_agy(self) -> None:
+        bot = AgyTelegramBot()
+
+        async def _run() -> None:
+            reader = asyncio.StreamReader()
+            reader.feed_data('{"event":"result","result":"已完成重要部署"}\n'.encode("utf-8"))
+            reader.feed_eof()
+            fake_session = SimpleNamespace(
+                alive=True,
+                proc=SimpleNamespace(stdout=reader, returncode=None),
+                stderr_lines=[],
+                send_turn=AsyncMock(),
+                touch=lambda: None,
+            )
+            bot._get_or_start_session = AsyncMock(return_value=(fake_session, False))  # type: ignore[method-assign]
+            bot._close_session = AsyncMock()  # type: ignore[method-assign]
+            bot.send_final_reply = AsyncMock(side_effect=TelegramError("Telegram down"))  # type: ignore[method-assign]
+
+            fake_tg_bot = SimpleNamespace(
+                send_chat_action=AsyncMock(),
+                send_message=AsyncMock(),
+            )
+            update = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=42, type="private"),
+                effective_message=SimpleNamespace(reply_text=AsyncMock()),
+            )
+            context = SimpleNamespace(bot=fake_tg_bot)
+
+            await bot._run_single_prompt(42, update, context, "deploy")
+            bot._close_session.assert_not_awaited()
+            self.assertEqual(list(bot._undelivered_replies[42]), ["已完成重要部署"])
+
+            # Cancel background retry task so test stays instant, then trigger redelivery explicitly
+            for task in list(bot._redelivery_tasks.values()):
+                task.cancel()
+            bot._redelivery_tasks.clear()
+
+            delivered = await bot._deliver_undelivered_for_chat(42, bot=fake_tg_bot)
+            self.assertEqual(delivered, 1)
+            self.assertNotIn(42, bot._undelivered_replies)
+            fake_tg_bot.send_message.assert_awaited_once()
+            sent_html = fake_tg_bot.send_message.call_args.kwargs["text"]
+            self.assertIn("补发此前未送达的回复", sent_html)
+            self.assertIn("已完成重要部署", sent_html)
+            # agy session was only invoked once (never re-run for redelivery)
+            self.assertEqual(fake_session.send_turn.await_count, 1)
+
+        asyncio.run(_run())
+
+    def test_file_approval_card_uses_unified_path_keys_and_denies_unknown_path(self) -> None:
+        from approval_bridge import ApprovalBridge
+
+        async def _run() -> None:
+            sent_cards: list[str] = []
+
+            async def _fake_send_message(chat_id: int, text: str, **_kwargs: object) -> object:
+                sent_cards.append(text)
+                return SimpleNamespace(message_id=77, edit_text=AsyncMock())
+
+            bridge = ApprovalBridge(allowed_users={42}, approval_timeout=0.05)
+            bridge.bind_bot(SimpleNamespace(send_message=_fake_send_message))
+
+            # 1. Unknown/missing path key fails closed immediately without sending truncated JSON card
+            res_unknown = await bridge.request_telegram_approval(
+                chat_id=42,
+                tool_name="write_file",
+                tool_args={"Content": "secret" * 100, "unexpected_key": "/tmp/a.txt"},
+                cwd="/root",
+            )
+            self.assertEqual(res_unknown["decision"], "deny")
+            self.assertEqual(len(sent_cards), 0)
+
+            # 2. Alternative path key (file_path) after huge Content displays full path on approval card
+            res_alt = await bridge.request_telegram_approval(
+                chat_id=42,
+                tool_name="edit_file",
+                tool_args={
+                    "Content": "A" * 500,
+                    "file_path": "/root/agy-telegram-bot/.env",
+                },
+                cwd="/root",
+            )
+            self.assertEqual(res_alt["decision"], "deny")  # timed out after 0.05s
+            self.assertEqual(len(sent_cards), 1)
+            self.assertIn("/root/agy-telegram-bot/.env", sent_cards[0])
+            self.assertNotIn("A" * 100, sent_cards[0])
+
+        asyncio.run(_run())
+
+    def test_compact_unknown_baseline_does_not_false_confirm_old_checkpoint(self) -> None:
+        from agy_telemetry import ContextStats
+        from stream_parser import StreamState
+
+        bot = AgyTelegramBot()
+
+        async def _run() -> None:
+            cfg = bot.store.get(42)
+            cfg.conversation_id = "conv-compact-unknown-base"
+            bot.store.save()
+
+            update = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=42, type="private"),
+                effective_message=SimpleNamespace(reply_text=AsyncMock()),
+            )
+            context = SimpleNamespace(bot=SimpleNamespace(send_chat_action=AsyncMock()))
+            bot._get_or_start_session = AsyncMock(  # type: ignore[method-assign]
+                return_value=(SimpleNamespace(alive=True), True)
+            )
+            bot.safe_reply_md = AsyncMock(return_value=SimpleNamespace(message_id=10))  # type: ignore[method-assign]
+            sent: list[str] = []
+
+            async def fake_send_final(_upd: object, _msg: object, text: str) -> None:
+                sent.append(text)
+
+            bot.send_final_reply = fake_send_final  # type: ignore[method-assign]
+
+            empty_state = StreamState(conversation_id="conv-compact-unknown-base", done=True)
+            bot._run_turn = AsyncMock(return_value=(empty_state, False))  # type: ignore[method-assign]
+            existing_stats = ContextStats(
+                conversation_id="conv-compact-unknown-base",
+                last_input_tokens=4000,
+                pre_compact_context_tokens=60000,
+                checkpoints=1,
+                compacted_after_last_call=True,
+            )
+            # Baseline read failed (None), post-turn read sees pre-existing checkpoint=1 -> must NOT claim success
+            with patch.object(
+                bot_mod, "read_context_stats", side_effect=[None, existing_stats]
+            ):
+                await bot._run_single_prompt(42, update, context, "/compact")
+            self.assertIn("压缩结果未能确认", sent[-1])
+            self.assertNotIn("已压缩", sent[-1])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
