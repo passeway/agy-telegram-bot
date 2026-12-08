@@ -56,6 +56,7 @@ class StreamState:
     saw_checkpoint: bool = False
     checkpoint_active: bool = False
     saw_step_error: bool = False
+    oversized_events: int = 0
     done: bool = False
 
     @property
@@ -63,6 +64,7 @@ class StreamState:
         """Return True if this turn already produced output, tool calls, checkpoints, or errors."""
         return bool(
             self.assistant_chunks
+            or self.oversized_events
             or self.final_result
             or self.tool_history
             or self.saw_checkpoint

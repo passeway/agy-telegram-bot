@@ -399,8 +399,7 @@ class AgyTelegramBot(
                 raw_line = await _next_stream_line()
             except StreamLineTooLongError as exc:
                 last_activity_ts = time.monotonic()
-                oversized = getattr(state, "_oversized_events", 0) + 1
-                setattr(state, "_oversized_events", oversized)
+                state.oversized_events += 1
                 logger.warning(
                     "Skipped oversized stream event (%d bytes > %d limit) for chat=%s",
                     exc.bytes_read,
@@ -552,7 +551,6 @@ class AgyTelegramBot(
                 and chat_id not in self.cancelled_chats
                 and not self._shutting_down
                 and not state.has_turn_activity
-                and not getattr(state, "_oversized_events", 0)
             ):
                 logger.warning(
                     "Idle warm agy session for chat=%s exited before turn activity; restarting once.",
@@ -645,10 +643,9 @@ class AgyTelegramBot(
                         "> 历史对话已归纳为检查点摘要，核心工作记忆已保留。"
                     )
 
-            oversized_cnt = int(getattr(state, "_oversized_events", 0) or 0)
-            if oversized_cnt > 0:
+            if state.oversized_events > 0:
                 overflow_note = (
-                    f"⚠️ **提示**：本轮有 {oversized_cnt} 条流输出事件超出单行大小上限（8 MiB）"
+                    f"⚠️ **提示**：本轮有 {state.oversized_events} 条流输出事件超出单行大小上限（8 MiB）"
                     "已被跳过，可能缺失部分明细。"
                 )
                 if final_text == "(无输出)":
