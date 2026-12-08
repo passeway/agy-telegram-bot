@@ -1,6 +1,6 @@
 # Antigravity (`agy`) Telegram 双向控制机器人
 
-> **v1.3.2** · 把官方 Google Antigravity CLI（`agy`）的完整终端体验搬进个人 Telegram 对话框。
+> **v1.4.0** · 把官方 Google Antigravity CLI（`agy`）的完整终端体验搬进个人 Telegram 对话框。
 
 通过 Telegram 远程与本机官方 Antigravity CLI（`agy`）进行常驻多轮对话，支持一键切换模型与推理强度、实时查看上下文占用与账号剩余额度、`/compact` 保留记忆压缩、Markdown 代码块一键复制、以及终端命令 Telegram 按钮授权。
 
@@ -44,10 +44,15 @@ vim .env
 - `ALLOWED_USER_IDS`：在 Telegram 找 `@userinfobot` 获取你的数字 ID（仅限本人使用）
 
 可选项：
-- `AGY_WORKDIR`：默认工作目录（留空默认当前用户家目录）
+- `AGY_WORKDIR`：默认工作目录（留空默认当前用户家目录；目录不存在时拒绝启动）
+- `ALLOWED_WORKDIRS`：允许 `/cd` 与会话运行的工作目录白名单（逗号分隔，留空不限制）
 - `AGY_BIN`：`agy` 可执行文件路径（留空自动查找）
 - `AGY_MODELS`：自定义 `/model` 按钮列表（留空则自动执行 `agy models` 获取）
+- `ALLOW_SANDBOX_OFF`：是否允许在 Telegram 内关闭终端沙箱（默认 `false` 锁定；设为 `true` 时关闭需二次确认）
 - `ALLOW_UNSAFE_MODE`：是否允许在 Telegram 内开启 `unsafe` 免确认模式（默认 `false` 锁定）
+- `AGY_REQUIRE_FILE_APPROVAL`：是否要求所有 `write_file`/`edit_file` 修改均经过审批（默认 `false` 仅拦受控敏感路径）
+- `AGY_DENY_UNKNOWN_TOOLS`：是否直接拒绝未知工具与外部 MCP 工具（默认 `false` 走 Telegram 审批卡片）
+- `AGY_STRICT_ENV`：是否为 `agy` 子进程启用最小环境变量白名单（默认 `false` 仅脱敏 Bot 秘钥、代理与 `AGY_TG_*`）
 - `SESSION_IDLE_MINUTES`：常驻 `agy` 子进程空闲自动休眠释放内存的分钟数（默认 `60`）
 - `TURN_IDLE_TIMEOUT_MINUTES`：单轮无输出静默超时分钟数（默认 `0` 不限时，等待审批按钮时不计时）
 - `REQUIRE_APPROVAL_HOOK`：严格钩子启动模式（默认 `false` 可选；设为 `true` 时钩子异常阻止启动）
@@ -62,7 +67,7 @@ vim .env
 .venv/bin/python approval_hook.py --install ~/.gemini/config/hooks.json
 ```
 
-> 说明：官方 `agy` 钩子注册在 `~/.gemini/config/hooks.json` 以在 `/cd` 切换任意目录时生效。钩子拆分为 `run_command` 与 `write_file|edit_file` 两条独立规则——在 Telegram 会话处于 `accept-edits` / `auto` 模式时自动接管终端命令与受控配置/核心运行文件修改审批（普通业务文件修改免弹窗放行）；在 SSH 终端直用 `agy` 时普通文件修改保持流畅免确认，仅终端命令与受控文件修改走终端原生 `"ask"` 确认与缓存。
+> 说明：官方 `agy` 钩子注册在 `~/.gemini/config/hooks.json` 以在 `/cd` 切换任意目录时生效。钩子采用统一 fail-closed 的 `"matcher": "*"` 全工具覆盖：纯只读内置工具与普通业务文件修改免弹窗放行，终端命令、`manage_task(send_input/kill)`、`schedule`、`run_workflow`、外部 MCP/未知工具以及受控敏感路径（`~/.gemini/`、`~/.ssh/`、Shell 启动脚本、凭据配置、Bot 运行代码与启动器）均统一纳管审批；在 SSH 终端直用 `agy` 时自动走终端原生 `"ask"` 确认。
 
 ### 5. 注册 systemd 开机自启服务（自动初始化钩子与记忆模板）
 

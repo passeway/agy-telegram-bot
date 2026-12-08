@@ -2,6 +2,21 @@
 
 All notable changes to `agy-telegram-bot` are documented in this file.
 
+## [v1.4.0] - 2026-12-08
+
+### 安全基线加固（方案 A+）
+- **全工具 `*` PreToolUse Hook 闭环**：`approval_hook.py` 将 `hooks.json` 规则升级为统一 fail-closed 的 `"matcher": "*"` 全覆盖；内置只读工具及 `manage_task(list/status)`、`manage_subagents(list)` 自动放行，`run_command`、`manage_task(send_input/kill)`、`schedule`、`run_workflow`、`invoke_subagent`/`swarm`、外部 MCP 及未知工具统一纳管审批（`ApprovalBridge` 渲染高风险/外部工具专用卡片并禁止加入会话白名单）。
+- **敏感路径与文件审批统一收紧**：`is_protected_file_target()` 扩容保护 `~/.ssh/`、`~/.bashrc`/`~/.profile`/`~/.zshrc`、`~/.gitconfig`、`~/.aws/`、`~/.kube/`、`~/.gnupg/`、`~/.config/gh/`、`~/.config/systemd/`、`/etc/cron*`、`/etc/sudoers*` 等持久化与凭据路径（含软链逃逸拦截）；`approval_hook.py` 与 `approval_bridge.py` 共用 `extract_file_target_path()`，缺失或不可识别目标路径与残缺 `AGY_TG_*` 审批环境一律 fail-closed 拒绝。
+- **私聊隐私与沙箱关闭锁定**：`is_allowed()` 强制仅限白名单本人私聊（`chat.type == "private"` 且 `chat.id == user.id`），命令菜单收敛至 `BotCommandScopeAllPrivateChats()`；新增 `ALLOW_SANDBOX_OFF=false` 默认锁死并冻结热重启，开启后关闭沙箱仍须 Telegram 二次按钮确认。
+- **按需严格安全开关与防注入边界**：新增 `ALLOWED_WORKDIRS`（限制 `/cd` 与会话目录并防软链越界）、`AGY_STRICT_ENV`（子进程最小环境变量白名单）、`AGY_REQUIRE_FILE_APPROVAL`（全文件修改审批）、`AGY_DENY_UNKNOWN_TOOLS`（直接拒绝未知/MCP 工具），全部纳入热重启防降级冻结；为上传附件补充不可信数据边界提示，`agy-tg doctor` 检测到多用户白名单时输出共享 Linux 权限提示。
+
+### 可靠性与并发状态机加固
+- **流式错误与超长结束事件防护**：`StreamState.final_text()` 在部分输出后发生错误或收到带正文 `FAILED` 结果时保留已有内容并明确附报错；`_readline_safe()` 溢出时以 O(1) 内存保留首尾 4 KiB 预览识别 `result`/`error` 结束事件，彻底避免 `TURN_IDLE_TIMEOUT_MINUTES=0` 下超长结束事件导致永久挂起。
+- **非阻塞补发与并发串行化**：流式进度发送与 `/compact` 过渡提示改为尽力而为，不再因偶发 `TelegramError` 误杀健康会话；最终回复送达失败时暂存至按聊天隔离的补发队列（先出队再发送防满缓冲误删、按聊天锁串行化、新任务前后台非阻塞触发补发），绝不重跑 `agy`。
+- **`/compact` 严谨证据核对**：区分 `checkpoint` 成功与失败状态（带正文时亦保留失败提示），`read_context_stats()` 过滤非成功 `CHECKPOINT` 记录，执行前后比对 `checkpoints` 计数并区分未知基准（`None`）与 `0`，杜绝无证据误报「已压缩」。
+- **交互与竞态修复**：工作目录不存在时直接拒绝启动而非静默回退家目录；`/stop` 与 `/new` 同步取消待合并媒体组与在途单文件下载；待办队列引入 `notice_done` 确认协调（未通知成功绝不执行）；审批卡片发送中被取消时立即清除残留按钮；统一 `.env` 解析单一来源（支持行内 `#` 注释），兼容 PTB `RetryAfter` `timedelta` 并为 `safe_reply_md()` 增加瞬时网络重试。
+- 自动化单元测试扩充至 **123 项**。
+
 ## [v1.3.2] - 2026-12-08
 
 ### 安全加固
