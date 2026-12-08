@@ -81,18 +81,27 @@ def check_env_file(env_file: Path) -> CheckResult:
             hint=f"请检查 {env_file} 中的 ALLOWED_USER_IDS",
         )
 
+    multi_user_hint = (
+        "注意：多个白名单用户共享同一 Linux 账号权限，单人自用建议仅保留 1 个 User ID"
+        if len(ids) > 1
+        else ""
+    )
     private_ok, mode_info = _check_file_mode_private(env_file)
     if not private_ok:
+        hint_parts = [f"建议收紧权限: chmod 600 {env_file}"]
+        if multi_user_hint:
+            hint_parts.append(multi_user_hint)
         return CheckResult(
             name="env",
             status="warn",
             detail=f"配置已就绪（白名单 {len(ids)} 人），但权限过宽（{mode_info}）",
-            hint=f"建议收紧权限: chmod 600 {env_file}",
+            hint="；".join(hint_parts),
         )
     return CheckResult(
         name="env",
         status="ok",
         detail=f"配置完整（白名单 {len(ids)} 人，权限 {mode_info}）",
+        hint=multi_user_hint,
     )
 
 

@@ -28,6 +28,7 @@ from agy_telemetry import (
     read_memory_snapshot,
 )
 from approval_hook import inspect_hook_health
+from services import is_workdir_allowed
 from session_runtime import is_valid_conversation_id, is_valid_model_spec
 
 logger = logging.getLogger("agy-telegram-bot")
@@ -369,6 +370,13 @@ class CommandHandlersMixin:
                 parse_mode=ParseMode.HTML,
             )
             return
+        allowed_roots = getattr(self, "allowed_workdirs", ())
+        if allowed_roots and not is_workdir_allowed(target, allowed_roots):
+            await update.effective_message.reply_text(
+                f"🔒 目录不在允许范围（<code>ALLOWED_WORKDIRS</code>）内: <code>{_h(target)}</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
         self.approval_bridge.clear_session_allowlist(chat_id)
         cfg.workdir = str(target)
         self.store.save()
@@ -694,10 +702,53 @@ class CommandHandlersMixin:
             if chat_id in self.running_chats:
                 await query.answer("⏳ 当前有任务运行中，请等待完成或先 /stop", show_alert=True)
                 return
-            cfg.sandbox = not cfg.sandbox
+            if cfg.sandbox:
+                if not getattr(self, "allow_sandbox_off", False):
+                    await query.answer(
+                        "🔒 关闭终端沙箱已在服务端禁用，需在服务器 .env 设置 ALLOW_SANDBOX_OFF=true",
+                        show_alert=True,
+                    )
+                    return
+                await query.answer()
+                confirm_markup = InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                "⚠️ 确认关闭", callback_data="cfg:sandbox:confirm_off"
+                            ),
+                            InlineKeyboardButton("❌ 取消", callback_data="status:settings"),
+                        ]
+                    ]
+                )
+                try:
+                    await query.edit_message_text(
+                        "▎<b>确认关闭终端沙箱</b>\n\n"
+                        "<blockquote>关闭后命令将直接运行在宿主环境中（仍受审批钩子保护，但失去沙箱隔离），确认关闭？</blockquote>",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=confirm_markup,
+                    )
+                except TelegramError:
+                    pass
+                return
+            cfg.sandbox = True
             self.store.save()
             need_restart_session = True
-            toast = f"终端沙箱已{'开启' if cfg.sandbox else '关闭'}"
+            toast = "终端沙箱已开启"
+        elif kind == "sandbox" and val == "confirm_off":
+            if chat_id in self.running_chats:
+                await query.answer("⏳ 当前有任务运行中，请等待完成或先 /stop", show_alert=True)
+                return
+            if not getattr(self, "allow_sandbox_off", False):
+                await query.answer(
+                    "🔒 关闭终端沙箱已在服务端禁用，需在服务器 .env 设置 ALLOW_SANDBOX_OFF=true",
+                    show_alert=True,
+                )
+                return
+            if cfg.sandbox:
+                cfg.sandbox = False
+                self.store.save()
+                need_restart_session = True
+            toast = "终端沙箱已关闭"
         elif kind == "toggle" and val == "verbose":
             cfg.verbose = not cfg.verbose
             self.store.save()
@@ -826,7 +877,32 @@ class CommandHandlersMixin:
         else:
             await update.effective_message.reply_text("用法: /sandbox on 或 /sandbox off")
             return
+        if not new_sb and not getattr(self, "allow_sandbox_off", False):
+            await update.effective_message.reply_text(
+                "🔒 关闭终端沙箱已在服务端锁定。\n"
+                "确需关闭请在服务器 <code>.env</code> 中设置 <code>ALLOW_SANDBOX_OFF=true</code> 后发送 /restart。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
         if await self._reject_if_running(update, chat_id):
+            return
+        if not new_sb and cfg.sandbox:
+            confirm_markup = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "⚠️ 确认关闭", callback_data="cfg:sandbox:confirm_off"
+                        ),
+                        InlineKeyboardButton("❌ 取消", callback_data="status:settings"),
+                    ]
+                ]
+            )
+            await self._reply_html_card(
+                update,
+                "▎<b>确认关闭终端沙箱</b>\n\n"
+                "<blockquote>关闭后命令将直接运行在宿主环境中（仍受审批钩子保护，但失去沙箱隔离），确认关闭？</blockquote>",
+                reply_markup=confirm_markup,
+            )
             return
         cfg.sandbox = new_sb
         self.store.save()

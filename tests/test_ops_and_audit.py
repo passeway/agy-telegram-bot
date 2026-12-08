@@ -451,13 +451,13 @@ class TestModularProtectedFiles(unittest.TestCase):
             ok, detail = inspect_hook_health(hooks_file)
             self.assertTrue(ok, msg=detail)
 
-            # Missing edit_file matcher -> fail
+            # Non-wildcard matcher (e.g. only write_file) -> fail
             data = json.loads(hooks_file.read_text(encoding="utf-8"))
-            data["telegram-approval"]["PreToolUse"][1]["matcher"] = "write_file"
+            data["telegram-approval"]["PreToolUse"][0]["matcher"] = "write_file"
             hooks_file.write_text(json.dumps(data), encoding="utf-8")
-            ok_no_edit, detail_no_edit = inspect_hook_health(hooks_file)
-            self.assertFalse(ok_no_edit)
-            self.assertIn("edit_file", detail_no_edit)
+            ok_no_wild, detail_no_wild = inspect_hook_health(hooks_file)
+            self.assertFalse(ok_no_wild)
+            self.assertIn("*", detail_no_wild)
 
             # Non-existent Python binary -> fail
             merge_hooks_json(hooks_file, app_dir / "missing_python", fake_hook)
@@ -994,30 +994,29 @@ class TestModularProtectedFiles(unittest.TestCase):
             spaced_dir.mkdir()
             hook_script = spaced_dir / "approval_hook.py"
 
-            # 1. Missing python binary -> both run_cmd (in TG) and edit_cmd return exit 0 + deny
+            # 1. Missing python binary -> wildcard command returns exit 0 + deny
             entry_missing_py = build_hook_entry(spaced_dir / "no_python", hook_script)
-            run_cmd = entry_missing_py["PreToolUse"][0]["hooks"][0]["command"]
-            edit_cmd = entry_missing_py["PreToolUse"][1]["hooks"][0]["command"]
+            self.assertEqual(entry_missing_py["PreToolUse"][0]["matcher"], "*")
+            all_cmd = entry_missing_py["PreToolUse"][0]["hooks"][0]["command"]
 
             env_tg = {"PATH": "/usr/bin:/bin", "AGY_TG_APPROVAL_URL": "http://127.0.0.1:1/approve"}
-            for cmd in (run_cmd, edit_cmd):
-                proc = subprocess.run(
-                    ["/bin/sh", "-c", cmd],
-                    input="{}",
-                    capture_output=True,
-                    text=True,
-                    env=env_tg,
-                    timeout=5,
-                )
-                self.assertEqual(proc.returncode, 0)
-                self.assertEqual(json.loads(proc.stdout.strip())["decision"], "deny")
+            proc = subprocess.run(
+                ["/bin/sh", "-c", all_cmd],
+                input="{}",
+                capture_output=True,
+                text=True,
+                env=env_tg,
+                timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(json.loads(proc.stdout.strip())["decision"], "deny")
 
             # 2. Crashing hook script in path with spaces -> fail-closed deny
             hook_script.write_text("import sys\nsys.exit(2)\n", encoding="utf-8")
             entry_crash = build_hook_entry(sys.executable, hook_script)
-            crash_edit_cmd = entry_crash["PreToolUse"][1]["hooks"][0]["command"]
+            crash_cmd = entry_crash["PreToolUse"][0]["hooks"][0]["command"]
             proc_crash = subprocess.run(
-                ["/bin/sh", "-c", crash_edit_cmd],
+                ["/bin/sh", "-c", crash_cmd],
                 input="{}",
                 capture_output=True,
                 text=True,

@@ -79,7 +79,13 @@ from handlers import (
     _MediaGroupBatch,
     _QueuedTurn,
 )
-from services import SessionServiceMixin, WorkdirNotFoundError, _BOT_PRIVATE_ENV_KEYS
+from services import (
+    SessionServiceMixin,
+    WorkdirNotAllowedError,
+    WorkdirNotFoundError,
+    _BOT_PRIVATE_ENV_KEYS,
+    parse_allowed_workdirs,
+)
 from session_runtime import (
     MAX_UPLOAD_BYTES,
     BotStateStore,
@@ -153,10 +159,17 @@ class AgyTelegramBot(
     def __init__(self) -> None:
         hot_restart = os.environ.pop("AGY_TG_HOT_RESTART", "") == "1"
         prev_allow_unsafe = os.environ.pop("AGY_TG_PREV_ALLOW_UNSAFE", None)
+        prev_allow_sandbox_off = os.environ.pop("AGY_TG_PREV_ALLOW_SANDBOX_OFF", None)
         prev_allowed_users = os.environ.pop("AGY_TG_PREV_ALLOWED_USERS", None)
         prev_agy_bin = os.environ.pop("AGY_TG_PREV_AGY_BIN", None)
         prev_path = os.environ.pop("AGY_TG_PREV_PATH", None)
         prev_require_hook = os.environ.pop("AGY_TG_PREV_REQUIRE_HOOK", None)
+        prev_require_file_approval = os.environ.pop(
+            "AGY_TG_PREV_REQUIRE_FILE_APPROVAL", None
+        )
+        prev_deny_unknown_tools = os.environ.pop("AGY_TG_PREV_DENY_UNKNOWN_TOOLS", None)
+        prev_strict_env = os.environ.pop("AGY_TG_PREV_STRICT_ENV", None)
+        prev_allowed_workdirs = os.environ.pop("AGY_TG_PREV_ALLOWED_WORKDIRS", None)
         load_dotenv(BASE_DIR / ".env", override=hot_restart)
 
         if hot_restart and prev_path is not None:
@@ -242,11 +255,61 @@ class AgyTelegramBot(
             )
             raw_require_hook = True
         self.require_approval_hook: bool = raw_require_hook
+
+        raw_require_file_approval = parse_bool(
+            os.environ.get("AGY_REQUIRE_FILE_APPROVAL"), default=False
+        )
+        if hot_restart and prev_require_file_approval == "1" and not raw_require_file_approval:
+            logger.warning(
+                "Blocked AGY_REQUIRE_FILE_APPROVAL downgrade across hot /restart; requires SSH systemctl restart."
+            )
+            raw_require_file_approval = True
+        self.require_file_approval: bool = raw_require_file_approval
+
+        raw_deny_unknown = parse_bool(
+            os.environ.get("AGY_DENY_UNKNOWN_TOOLS"), default=False
+        )
+        if hot_restart and prev_deny_unknown_tools == "1" and not raw_deny_unknown:
+            logger.warning(
+                "Blocked AGY_DENY_UNKNOWN_TOOLS downgrade across hot /restart; requires SSH systemctl restart."
+            )
+            raw_deny_unknown = True
+        self.deny_unknown_tools: bool = raw_deny_unknown
+
+        raw_strict_env = parse_bool(os.environ.get("AGY_STRICT_ENV"), default=False)
+        if hot_restart and prev_strict_env == "1" and not raw_strict_env:
+            logger.warning(
+                "Blocked AGY_STRICT_ENV downgrade across hot /restart; requires SSH systemctl restart."
+            )
+            raw_strict_env = True
+        self.strict_env: bool = raw_strict_env
+
+        raw_allowed_workdirs = parse_allowed_workdirs(os.environ.get("ALLOWED_WORKDIRS"))
+        if hot_restart and prev_allowed_workdirs:
+            frozen_workdirs = parse_allowed_workdirs(prev_allowed_workdirs)
+            if frozen_workdirs and raw_allowed_workdirs != frozen_workdirs:
+                logger.warning(
+                    "Blocked ALLOWED_WORKDIRS modification across hot /restart; requires SSH systemctl restart."
+                )
+                raw_allowed_workdirs = frozen_workdirs
+        self.allowed_workdirs: tuple[Path, ...] = raw_allowed_workdirs
+
         UPLOAD_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         with suppress(OSError):
             os.chmod(UPLOAD_DIR, 0o700)
         home_dir = str(Path.home())
         default_workdir = os.environ.get("AGY_WORKDIR", home_dir).strip() or home_dir
+        env_sandbox = parse_bool(os.environ.get("AGY_SANDBOX"), default=True)
+        raw_allow_sandbox_off = parse_bool(
+            os.environ.get("ALLOW_SANDBOX_OFF"), default=False
+        ) or (not env_sandbox)
+        if hot_restart and prev_allow_sandbox_off == "0" and raw_allow_sandbox_off:
+            logger.warning(
+                "Blocked ALLOW_SANDBOX_OFF escalation across hot /restart; requires SSH systemctl restart."
+            )
+            raw_allow_sandbox_off = False
+        self.allow_sandbox_off: bool = raw_allow_sandbox_off
+
         env_skip_perms = parse_bool(
             os.environ.get("AGY_SKIP_PERMISSIONS"), default=False
         )
@@ -266,19 +329,24 @@ class AgyTelegramBot(
             model=os.environ.get("AGY_MODEL", "").strip(),
             effort=self.effort,
             mode=os.environ.get("AGY_MODE", "accept-edits").strip() or "accept-edits",
-            sandbox=parse_bool(os.environ.get("AGY_SANDBOX"), default=True),
+            sandbox=(True if not self.allow_sandbox_off else env_sandbox),
             skip_permissions=(env_skip_perms and self.allow_unsafe_mode),
             verbose=parse_bool(os.environ.get("AGY_VERBOSE"), default=False),
         )
         self.store = BotStateStore(STATE_FILE, defaults)
+        state_hardened = False
         if not self.allow_unsafe_mode:
-            downgraded = False
             for chat_cfg in self.store.chats.values():
                 if chat_cfg.skip_permissions:
                     chat_cfg.skip_permissions = False
-                    downgraded = True
-            if downgraded:
-                self.store.save()
+                    state_hardened = True
+        if not self.allow_sandbox_off:
+            for chat_cfg in self.store.chats.values():
+                if not chat_cfg.sandbox:
+                    chat_cfg.sandbox = True
+                    state_hardened = True
+        if state_hardened:
+            self.store.save()
         self.env_models = parse_env_models(os.environ.get("AGY_MODELS", ""))
         self._cached_models: list[tuple[str, str]] = []
         self._models_cached_at: float = 0.0
@@ -813,6 +881,14 @@ class AgyTelegramBot(
                 self._record_undelivered_reply(chat_id, final_text, bot=context.bot)
             return False
 
+        except WorkdirNotAllowedError as exc:
+            with suppress(TelegramError):
+                await self.send_final_reply(
+                    update,
+                    status_msg_box[0],
+                    f"🔒 **当前工作目录不在允许范围内**\n\n> 目录 `{exc.workdir}` 超出 `ALLOWED_WORKDIRS` 限制，已拒绝启动会话；请先发送 `/cd <允许目录>`。",
+                )
+            return False
         except WorkdirNotFoundError as exc:
             with suppress(TelegramError):
                 await self.send_final_reply(
@@ -1264,6 +1340,9 @@ class AgyTelegramBot(
             os.environ["AGY_TG_PREV_ALLOW_UNSAFE"] = (
                 "1" if self.allow_unsafe_mode else "0"
             )
+            os.environ["AGY_TG_PREV_ALLOW_SANDBOX_OFF"] = (
+                "1" if self.allow_sandbox_off else "0"
+            )
             os.environ["AGY_TG_PREV_ALLOWED_USERS"] = ",".join(
                 str(uid) for uid in sorted(self.allowed_users)
             )
@@ -1271,6 +1350,16 @@ class AgyTelegramBot(
             os.environ["AGY_TG_PREV_PATH"] = self._startup_path
             os.environ["AGY_TG_PREV_REQUIRE_HOOK"] = (
                 "1" if self.require_approval_hook else "0"
+            )
+            os.environ["AGY_TG_PREV_REQUIRE_FILE_APPROVAL"] = (
+                "1" if self.require_file_approval else "0"
+            )
+            os.environ["AGY_TG_PREV_DENY_UNKNOWN_TOOLS"] = (
+                "1" if self.deny_unknown_tools else "0"
+            )
+            os.environ["AGY_TG_PREV_STRICT_ENV"] = "1" if self.strict_env else "0"
+            os.environ["AGY_TG_PREV_ALLOWED_WORKDIRS"] = ",".join(
+                str(p) for p in self.allowed_workdirs
             )
             sys.stdout.flush()
             sys.stderr.flush()

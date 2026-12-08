@@ -32,6 +32,70 @@ class WorkdirNotFoundError(NotADirectoryError):
         self.workdir = workdir
         super().__init__(f"Configured workdir does not exist: {workdir}")
 
+
+class WorkdirNotAllowedError(PermissionError):
+    """Raised when a chat's working directory falls outside ALLOWED_WORKDIRS."""
+
+    def __init__(self, workdir: str) -> None:
+        self.workdir = workdir
+        super().__init__(f"Configured workdir is outside ALLOWED_WORKDIRS: {workdir}")
+
+
+def parse_allowed_workdirs(raw: str | None) -> tuple[Path, ...]:
+    """Parse comma-separated ALLOWED_WORKDIRS into normalized resolved Path roots."""
+    if not raw or not raw.strip():
+        return ()
+    roots: list[Path] = []
+    for part in raw.split(","):
+        val = part.strip()
+        if not val:
+            continue
+        p = Path(val).expanduser()
+        try:
+            roots.append(p.resolve())
+        except OSError:
+            roots.append(Path(os.path.normpath(str(p))))
+    return tuple(roots)
+
+
+def is_workdir_allowed(target: Path, allowed_roots: tuple[Path, ...]) -> bool:
+    """Return True if allowed_roots is empty or target (lexical + resolved) is within an allowed root."""
+    if not allowed_roots:
+        return True
+    try:
+        resolved = target.resolve()
+    except OSError:
+        return False
+    return any(
+        resolved == root or root in resolved.parents
+        for root in allowed_roots
+    )
+
+
+_STRICT_CHILD_ENV_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NO_PROXY",
+        "no_proxy",
+    }
+)
+
 _BOT_PRIVATE_ENV_KEYS: frozenset[str] = frozenset(
     {
         "TELEGRAM_BOT_TOKEN",
@@ -44,14 +108,26 @@ _BOT_PRIVATE_ENV_KEYS: frozenset[str] = frozenset(
         "https_proxy",
         "all_proxy",
         "ALLOW_UNSAFE_MODE",
+        "ALLOW_SANDBOX_OFF",
+        "REQUIRE_APPROVAL_HOOK",
+        "AGY_REQUIRE_FILE_APPROVAL",
+        "AGY_DENY_UNKNOWN_TOOLS",
+        "AGY_STRICT_ENV",
+        "ALLOWED_WORKDIRS",
         "AGY_SKIP_PERMISSIONS",
         "AGY_AUDIT_LOG",
         "AGY_BIN",
         "AGY_TG_HOT_RESTART",
         "AGY_TG_PREV_ALLOW_UNSAFE",
+        "AGY_TG_PREV_ALLOW_SANDBOX_OFF",
         "AGY_TG_PREV_ALLOWED_USERS",
         "AGY_TG_PREV_AGY_BIN",
         "AGY_TG_PREV_PATH",
+        "AGY_TG_PREV_REQUIRE_HOOK",
+        "AGY_TG_PREV_REQUIRE_FILE_APPROVAL",
+        "AGY_TG_PREV_DENY_UNKNOWN_TOOLS",
+        "AGY_TG_PREV_STRICT_ENV",
+        "AGY_TG_PREV_ALLOWED_WORKDIRS",
     }
 )
 
@@ -98,22 +174,33 @@ class SessionServiceMixin:
         return not cfg.skip_permissions and cfg.mode in ("accept-edits", "auto")
 
     @staticmethod
-    def _build_child_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    def _build_child_env(
+        base_env: dict[str, str] | None = None,
+        *,
+        strict: bool = False,
+    ) -> dict[str, str]:
         """Return a sanitized environment for agy child processes without Bot tokens/secrets."""
         src = base_env if base_env is not None else dict(os.environ)
-        return {
+        cleaned = {
             k: v
             for k, v in src.items()
             if k not in _BOT_PRIVATE_ENV_KEYS and not k.startswith("AGY_TG_")
         }
+        if strict:
+            return {k: v for k, v in cleaned.items() if k in _STRICT_CHILD_ENV_ALLOWLIST}
+        return cleaned
 
     def _build_session_env(
         self: Any, chat_id: int, cfg: ChatConfig
     ) -> dict[str, str]:
         """Construct child env for persistent agy session with runtime bridge & audit paths."""
-        env = self._build_child_env()
+        env = self._build_child_env(strict=bool(getattr(self, "strict_env", False)))
         if cfg.skip_permissions:
             env["AGY_TG_SKIP_PERMS"] = "1"
+        if getattr(self, "require_file_approval", False):
+            env["AGY_TG_REQUIRE_FILE_APPROVAL"] = "1"
+        if getattr(self, "deny_unknown_tools", False):
+            env["AGY_TG_DENY_UNKNOWN_TOOLS"] = "1"
         audit_path = getattr(self, "audit_log_path", None)
         if audit_path is not None:
             try:
@@ -136,6 +223,9 @@ class SessionServiceMixin:
         workdir_path = Path(cfg.workdir)
         if not workdir_path.is_dir():
             raise WorkdirNotFoundError(cfg.workdir)
+        allowed_roots = getattr(self, "allowed_workdirs", ())
+        if allowed_roots and not is_workdir_allowed(workdir_path, allowed_roots):
+            raise WorkdirNotAllowedError(cfg.workdir)
         workdir = str(workdir_path)
         cmd = self.build_agy_cmd(cfg)
         env = self._build_session_env(chat_id, cfg)
@@ -298,7 +388,9 @@ class SessionServiceMixin:
                     self.agy_bin,
                     subcmd,
                     *extra_args,
-                    env=self._build_child_env(),
+                    env=self._build_child_env(
+                        strict=bool(getattr(self, "strict_env", False))
+                    ),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     start_new_session=True,

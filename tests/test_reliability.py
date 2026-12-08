@@ -1325,6 +1325,267 @@ class TestReliabilityHardening(unittest.TestCase):
         finally:
             bot_mod.UPLOAD_DIR = old_upload_dir
 
+    def test_plan_a_plus_full_tool_hook_and_expanded_sensitive_paths(self) -> None:
+        import subprocess
+        import sys
+        from approval_hook import is_protected_file_target
+
+        hook_script = Path(__file__).resolve().parent.parent / "approval_hook.py"
+
+        def _run_hook(tool_name: str, args: dict[str, object], extra_env: dict[str, str] | None = None) -> dict[str, object]:
+            env = {"PATH": "/usr/bin:/bin", **(extra_env or {})}
+            proc = subprocess.run(
+                [sys.executable, str(hook_script)],
+                input=json.dumps({"toolCall": {"name": tool_name, "args": args}, "cwd": "/tmp"}),
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            return json.loads(proc.stdout.strip())
+
+        # 1. Safe read-only tools & read-only manage_task/manage_subagents auto-allow
+        for tname, targs in (
+            ("read_file", {"Path": "/tmp/a.txt"}),
+            ("search_web", {"query": "python"}),
+            ("update_steps", {"steps": []}),
+            ("manage_task", {"Action": "list"}),
+            ("manage_task", {"Action": "status", "TaskId": "t1"}),
+            ("manage_subagents", {"Action": "list"}),
+        ):
+            self.assertEqual(_run_hook(tname, targs)["decision"], "allow", msg=tname)
+
+        # 2. High-risk mutating tools require approval (ask in SSH)
+        for tname, targs in (
+            ("manage_task", {"Action": "send_input", "TaskId": "t1", "Input": "rm -rf /\n"}),
+            ("manage_task", {"Action": "kill", "TaskId": "t1"}),
+            ("schedule", {"CronExpression": "*/5 * * * *", "IsDaemon": True, "Prompt": "ping"}),
+            ("run_workflow", {"Script": "print(1)"}),
+            ("invoke_subagent", {"TypeName": "self", "Role": "Worker", "Prompt": "hi"}),
+            ("swarm", {"action": "add", "name": "w1", "brief": "do x"}),
+            ("mcp_github_delete_repo", {"repo": "owner/app"}),
+        ):
+            self.assertEqual(_run_hook(tname, targs)["decision"], "ask", msg=tname)
+
+        # 3. AGY_TG_DENY_UNKNOWN_TOOLS=1 denies unknown / MCP tools immediately
+        res_mcp_deny = _run_hook(
+            "mcp_github_delete_repo",
+            {"repo": "owner/app"},
+            {"AGY_TG_DENY_UNKNOWN_TOOLS": "1"},
+        )
+        self.assertEqual(res_mcp_deny["decision"], "deny")
+
+        # 4. AGY_TG_REQUIRE_FILE_APPROVAL=1 requires approval even for ordinary project edits
+        self.assertEqual(
+            _run_hook("write_file", {"Path": "/tmp/ordinary.txt"})["decision"],
+            "allow",
+        )
+        self.assertEqual(
+            _run_hook(
+                "write_file",
+                {"Path": "/tmp/ordinary.txt"},
+                {"AGY_TG_REQUIRE_FILE_APPROVAL": "1"},
+            )["decision"],
+            "ask",
+        )
+
+        # 5. Expanded sensitive path protection (SSH, shell rc, cloud creds, cron, symlink escape)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            (fake_home / ".ssh").mkdir(parents=True)
+            ssh_keys = fake_home / ".ssh" / "authorized_keys"
+            ssh_keys.write_text("", encoding="utf-8")
+            link_escape = Path(tmp) / "innocent.txt"
+            link_escape.symlink_to(ssh_keys)
+
+            for sensitive in (
+                str(ssh_keys),
+                str(link_escape),
+                str(fake_home / ".bashrc"),
+                str(fake_home / ".zshrc"),
+                str(fake_home / ".gitconfig"),
+                str(fake_home / ".aws" / "credentials"),
+                str(fake_home / ".kube" / "config"),
+                str(fake_home / ".config" / "gh" / "hosts.yml"),
+                "/etc/cron.d/backdoor",
+                "/etc/sudoers.d/nopasswd",
+            ):
+                self.assertTrue(
+                    is_protected_file_target(
+                        {"Path": sensitive}, cwd="/tmp", home_dir=fake_home
+                    ),
+                    msg=f"Expected sensitive path to be protected: {sensitive}",
+                )
+
+    def test_plan_a_plus_sandbox_lock_workdir_allowlist_strict_env_and_cards(self) -> None:
+        from approval_bridge import ApprovalBridge
+        from diagnostics import check_env_file
+        from services import WorkdirNotAllowedError
+
+        saved_keys = (
+            "ALLOW_SANDBOX_OFF",
+            "AGY_SANDBOX",
+            "ALLOWED_WORKDIRS",
+            "AGY_STRICT_ENV",
+            "AGY_REQUIRE_FILE_APPROVAL",
+            "AGY_DENY_UNKNOWN_TOOLS",
+            "AGY_TG_PREV_ALLOW_SANDBOX_OFF",
+            "AGY_TG_PREV_STRICT_ENV",
+            "AGY_TG_PREV_ALLOWED_WORKDIRS",
+            "AGY_TG_PREV_REQUIRE_FILE_APPROVAL",
+            "AGY_TG_PREV_DENY_UNKNOWN_TOOLS",
+        )
+        old_extra = {k: os.environ.get(k) for k in saved_keys}
+        try:
+            for k in saved_keys:
+                os.environ.pop(k, None)
+
+            # 1. Default ALLOW_SANDBOX_OFF=false blocks /sandbox off and hardens state.json
+            bot = AgyTelegramBot()
+            self.assertFalse(bot.allow_sandbox_off)
+            owner = SimpleNamespace(id=42, username="owner")
+            priv_chat = SimpleNamespace(id=42, type="private")
+
+            async def _run_controls() -> None:
+                msg = SimpleNamespace(reply_text=AsyncMock())
+                upd = SimpleNamespace(
+                    effective_user=owner,
+                    effective_chat=priv_chat,
+                    effective_message=msg,
+                )
+                await bot.cmd_sandbox(upd, SimpleNamespace(args=["off"]))
+                self.assertIn("ALLOW_SANDBOX_OFF=true", msg.reply_text.call_args.args[0])
+                self.assertTrue(bot.store.get(42).sandbox)
+
+                # Hot restart cannot escalate ALLOW_SANDBOX_OFF 0 -> 1
+                os.environ["ALLOW_SANDBOX_OFF"] = "true"
+                os.environ["AGY_TG_HOT_RESTART"] = "1"
+                os.environ["AGY_TG_PREV_ALLOW_SANDBOX_OFF"] = "0"
+                with patch.object(bot_mod, "load_dotenv"):
+                    bot_frozen = AgyTelegramBot()
+                self.assertFalse(bot_frozen.allow_sandbox_off)
+
+                # With ALLOW_SANDBOX_OFF=true (fresh start), /sandbox off asks for confirmation first
+                os.environ.pop("AGY_TG_HOT_RESTART", None)
+                os.environ.pop("AGY_TG_PREV_ALLOW_SANDBOX_OFF", None)
+                with patch.object(bot_mod, "load_dotenv"):
+                    bot_allow = AgyTelegramBot()
+                bot_allow._restart_session_bg = AsyncMock()  # type: ignore[method-assign]
+                msg2 = SimpleNamespace(reply_text=AsyncMock())
+                upd2 = SimpleNamespace(
+                    effective_user=owner,
+                    effective_chat=priv_chat,
+                    effective_message=msg2,
+                )
+                await bot_allow.cmd_sandbox(upd2, SimpleNamespace(args=["off"]))
+                self.assertTrue(bot_allow.store.get(42).sandbox)  # Still ON pending confirm
+                self.assertIn("确认关闭终端沙箱", msg2.reply_text.call_args.args[0])
+
+                # Clicking confirm_off disables sandbox
+                q_confirm = SimpleNamespace(
+                    data="cfg:sandbox:confirm_off",
+                    answer=AsyncMock(),
+                    edit_message_text=AsyncMock(),
+                )
+                await bot_allow.on_settings_callback(
+                    SimpleNamespace(
+                        callback_query=q_confirm,
+                        effective_user=owner,
+                        effective_chat=priv_chat,
+                    ),
+                    SimpleNamespace(),
+                )
+                self.assertFalse(bot_allow.store.get(42).sandbox)
+
+                # 2. ALLOWED_WORKDIRS blocks /cd outside allowlist & symlink escape & _start_session
+                with tempfile.TemporaryDirectory() as ws_tmp:
+                    ws = Path(ws_tmp) / "workspace"
+                    outside = Path(ws_tmp) / "outside"
+                    ws.mkdir()
+                    outside.mkdir()
+                    sym_escape = ws / "link_out"
+                    sym_escape.symlink_to(outside)
+
+                    os.environ["ALLOWED_WORKDIRS"] = str(ws)
+                    bot_wd = AgyTelegramBot()
+                    bot_wd._restart_session_bg = AsyncMock()  # type: ignore[method-assign]
+                    bot_wd.store.get(42).workdir = str(ws)
+
+                    msg_cd = SimpleNamespace(reply_text=AsyncMock())
+                    upd_cd = SimpleNamespace(
+                        effective_user=owner,
+                        effective_chat=priv_chat,
+                        effective_message=msg_cd,
+                    )
+                    await bot_wd.cmd_cd(upd_cd, SimpleNamespace(args=[str(outside)]))
+                    self.assertIn("ALLOWED_WORKDIRS", msg_cd.reply_text.call_args.args[0])
+                    await bot_wd.cmd_cd(upd_cd, SimpleNamespace(args=[str(sym_escape)]))
+                    self.assertIn("ALLOWED_WORKDIRS", msg_cd.reply_text.call_args.args[0])
+
+                    bot_wd.store.get(42).workdir = str(outside)
+                    with self.assertRaises(WorkdirNotAllowedError):
+                        await bot_wd._start_session(42, bot_wd.store.get(42))
+
+                # 3. AGY_STRICT_ENV=true filters child env to strict allowlist
+                strict_out = AgyTelegramBot._build_child_env(
+                    {
+                        "PATH": "/usr/bin",
+                        "HOME": "/root",
+                        "TELEGRAM_BOT_TOKEN": "secret",
+                        "OPENAI_API_KEY": "sk-leak",
+                        "CUSTOM_TOKEN": "xyz",
+                        "LANG": "C.UTF-8",
+                    },
+                    strict=True,
+                )
+                self.assertEqual(strict_out, {"PATH": "/usr/bin", "HOME": "/root", "LANG": "C.UTF-8"})
+
+                # 4. ApprovalBridge renders dedicated high-risk & external/MCP cards without session allowlist
+                cards: list[tuple[str, object]] = []
+
+                async def _cap_card(chat_id: int, text: str, reply_markup: object = None, **_kw: object) -> object:
+                    cards.append((text, reply_markup))
+                    return SimpleNamespace(message_id=91, edit_text=AsyncMock())
+
+                bridge = ApprovalBridge(allowed_users={42}, approval_timeout=0.05)
+                bridge.bind_bot(SimpleNamespace(send_message=_cap_card))
+                await bridge.request_telegram_approval(
+                    chat_id=42,
+                    tool_name="manage_task",
+                    tool_args={"Action": "send_input", "TaskId": "t1", "Input": "id\n"},
+                    cwd="/root",
+                )
+                await bridge.request_telegram_approval(
+                    chat_id=42,
+                    tool_name="mcp_postgres_query",
+                    tool_args={"sql": "DROP TABLE users"},
+                    cwd="/root",
+                )
+                self.assertIn("高风险工具", cards[0][0])
+                self.assertIn("外部/未知工具", cards[1][0])
+                # Neither card offers approve:session:*
+                for _txt, mk in cards:
+                    flat_cb = [btn.callback_data for row in mk.inline_keyboard for btn in row]  # type: ignore[union-attr]
+                    self.assertFalse(any(cb.startswith("approve:session:") for cb in flat_cb))
+
+                # 5. diagnostics multi-user hint surfaces shared-privilege reminder
+                with tempfile.TemporaryDirectory() as env_tmp:
+                    ef = Path(env_tmp) / ".env"
+                    ef.write_text("TELEGRAM_BOT_TOKEN=1:a\nALLOWED_USER_IDS=42,99\n", encoding="utf-8")
+                    os.chmod(ef, 0o600)
+                    res_env = check_env_file(ef)
+                    self.assertEqual(res_env.status, "ok")
+                    self.assertIn("共享同一 Linux 账号权限", res_env.hint)
+
+            asyncio.run(_run_controls())
+        finally:
+            for k, v in old_extra.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

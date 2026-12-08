@@ -41,10 +41,105 @@ PROTECTED_BOT_FILENAMES = frozenset(
 PROTECTED_BOT_SUFFIXES = frozenset(
     {".py", ".pyw", ".pyc", ".pyo", ".pyd", ".so", ".pth", ".sh"}
 )
+SAFE_READONLY_TOOLS = frozenset(
+    {
+        "read_file",
+        "search_web",
+        "update_steps",
+        "ask_question",
+        "send_message",
+        "view_file",
+        "view_file_outline",
+        "view_code_item",
+        "list_dir",
+        "find_by_name",
+        "grep_search",
+    }
+)
+KNOWN_APPROVAL_TOOLS = frozenset(
+    {
+        "run_command",
+        "schedule",
+        "run_workflow",
+        "invoke_subagent",
+        "define_subagent",
+        "swarm",
+        "manage_task",
+        "manage_subagents",
+    }
+)
+_HOME_SENSITIVE_REL_DIRS: tuple[tuple[str, ...], ...] = (
+    (".ssh",),
+    (".aws",),
+    (".kube",),
+    (".gnupg",),
+    (".config", "gh"),
+    (".config", "systemd"),
+)
+_HOME_SENSITIVE_FILES = frozenset(
+    {
+        ".bashrc",
+        ".bash_profile",
+        ".bash_login",
+        ".profile",
+        ".zshrc",
+        ".zprofile",
+        ".zshenv",
+        ".gitconfig",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+    }
+)
+_SYSTEM_SENSITIVE_PATHS: tuple[str, ...] = (
+    "/etc/cron.d",
+    "/etc/cron.daily",
+    "/etc/cron.hourly",
+    "/etc/cron.weekly",
+    "/etc/cron.monthly",
+    "/etc/crontab",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/etc/systemd",
+    "/var/spool/cron",
+)
 _AUDIT_DISABLE_VALUES = frozenset({"off", "none", "false", "0"})
+_TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 _HOOK_CALL_RE = re.compile(
     r"""(?:\bexec\s+|then\s+)(?P<py>'[^']+'|"[^"]+"|[^\s;]+)\s+(?P<script>'[^']+'|"[^"]+"|[^\s;]+)"""
 )
+
+
+def _env_flag_enabled(*keys: str) -> bool:
+    for key in keys:
+        val = os.environ.get(key)
+        if val is not None and val.strip().lower() in _TRUE_ENV_VALUES:
+            return True
+    return False
+
+
+def is_safe_readonly_tool(tool_name: str, tool_args: dict[str, Any]) -> bool:
+    """Return True only for built-in read-only/UI tools that never mutate state or run code."""
+    name = (tool_name or "").strip()
+    if name in SAFE_READONLY_TOOLS:
+        return True
+    if name == "manage_task":
+        action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
+        return action in ("list", "status")
+    if name == "manage_subagents":
+        action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
+        return action == "list"
+    return False
+
+
+def is_known_tool(tool_name: str) -> bool:
+    """Return True if tool_name belongs to the known built-in Antigravity toolset."""
+    name = (tool_name or "").strip()
+    return (
+        name in SAFE_READONLY_TOOLS
+        or name in KNOWN_APPROVAL_TOOLS
+        or name in ("write_file", "edit_file")
+    )
 
 
 def _shell_single_quote(value: str) -> str:
@@ -236,7 +331,13 @@ def is_protected_file_target(
     target_paths = (lexical, resolved)
 
     home = home_dir if home_dir is not None else Path.home()
+    home_variants = _path_variants(home)
     gemini_variants = _path_variants(home / ".gemini")
+    sensitive_dirs: list[Path] = list(gemini_variants)
+    for rel_parts in _HOME_SENSITIVE_REL_DIRS:
+        sensitive_dirs.extend(_path_variants(home.joinpath(*rel_parts)))
+    for sys_path_str in _SYSTEM_SENSITIVE_PATHS:
+        sensitive_dirs.extend(_path_variants(Path(sys_path_str)))
 
     raw_app_dir = app_dir if app_dir is not None else BOT_APP_DIR
     app_dir_variants = _path_variants(raw_app_dir)
@@ -264,7 +365,9 @@ def is_protected_file_target(
             return True
         if fname == "hooks.json" or fname.endswith(".service"):
             return True
-        if any(_is_same_or_under(target, gdir) for gdir in gemini_variants):
+        if any(_is_same_or_under(target, sdir) for sdir in sensitive_dirs):
+            return True
+        if target.parent in home_variants and fname in _HOME_SENSITIVE_FILES:
             return True
         if any(_is_same_or_under(target, sdir) for sdir in protected_subdirs):
             return True
@@ -286,7 +389,7 @@ def is_protected_file_target(
 
 
 def build_hook_entry(python_bin: str | Path, hook_script: str | Path) -> dict[str, Any]:
-    """Build a fail-closed `telegram-approval` hook block for `~/.gemini/config/hooks.json`."""
+    """Build a fail-closed wildcard (`*`) `telegram-approval` hook block for `~/.gemini/config/hooks.json`."""
     py_q = _shell_single_quote(str(python_bin))
     script_q = _shell_single_quote(str(hook_script))
     invoke_fail_closed = (
@@ -294,12 +397,7 @@ def build_hook_entry(python_bin: str | Path, hook_script: str | Path) -> dict[st
         f"{py_q} {script_q} || printf '{{\"decision\":\"deny\",\"reason\":\"Approval hook execution failed.\"}}\\n'; "
         f"else printf '{{\"decision\":\"deny\",\"reason\":\"Approval hook runtime missing.\"}}\\n'; fi"
     )
-    run_cmd = (
-        f'if [ -n "$AGY_TG_APPROVAL_URL" ]; then {invoke_fail_closed}; '
-        'elif [ "$AGY_TG_SKIP_PERMS" = "1" ]; then printf \'{"decision":"allow"}\\n\'; '
-        'else printf \'{"decision":"ask"}\\n\'; fi'
-    )
-    edit_cmd = (
+    all_tools_cmd = (
         'if [ "$AGY_TG_SKIP_PERMS" = "1" ]; then printf \'{"decision":"allow"}\\n\'; '
         f"else {invoke_fail_closed}; fi"
     )
@@ -307,25 +405,15 @@ def build_hook_entry(python_bin: str | Path, hook_script: str | Path) -> dict[st
         "enabled": True,
         "PreToolUse": [
             {
-                "matcher": "run_command",
+                "matcher": "*",
                 "hooks": [
                     {
                         "type": "command",
-                        "command": run_cmd,
+                        "command": all_tools_cmd,
                         "timeout": 130,
                     }
                 ],
-            },
-            {
-                "matcher": "write_file|edit_file",
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": edit_cmd,
-                        "timeout": 130,
-                    }
-                ],
-            },
+            }
         ],
     }
 
@@ -415,50 +503,30 @@ def inspect_hook_health(hooks_path: Path | None = None) -> tuple[bool, str]:
     if not isinstance(pre_list, list) or not pre_list:
         return False, "telegram-approval 缺少 PreToolUse 规则"
 
-    has_run_rule = False
-    has_write_file_rule = False
-    has_edit_file_rule = False
+    has_wildcard_rule = False
     path_errors: list[str] = []
 
     for entry in pre_list:
         if not isinstance(entry, dict):
             continue
         matcher = str(entry.get("matcher") or "").strip()
-        tokens = {part.strip() for part in matcher.split("|") if part.strip()}
         hooks = entry.get("hooks") if isinstance(entry.get("hooks"), list) else []
         cmd = str(hooks[0].get("command") or "") if (hooks and isinstance(hooks[0], dict)) else ""
         if "approval_hook.py" not in cmd:
             continue
 
-        if tokens == {"run_command"} and '"decision":"ask"' in cmd:
-            ok_paths, err = _validate_hook_command_paths(cmd)
-            if not ok_paths:
-                path_errors.append(f"run_command 规则异常: {err}")
-            else:
-                has_run_rule = True
-        elif "run_command" not in tokens and ({"write_file", "edit_file"} & tokens):
-            ok_paths, err = _validate_hook_command_paths(cmd)
-            if not ok_paths:
-                path_errors.append(f"文件保护规则异常: {err}")
-            else:
-                if "write_file" in tokens:
-                    has_write_file_rule = True
-                if "edit_file" in tokens:
-                    has_edit_file_rule = True
+        ok_paths, err = _validate_hook_command_paths(cmd)
+        if not ok_paths:
+            path_errors.append(f"{matcher or '*'} 规则异常: {err}")
+        elif matcher == "*":
+            has_wildcard_rule = True
 
     if path_errors:
         return False, "；".join(path_errors)
-    if not has_run_rule:
-        return False, "缺少有效的 run_command 审批钩子规则，请运行 approval_hook.py --install 修复"
-    missing_file_tools: list[str] = []
-    if not has_write_file_rule:
-        missing_file_tools.append("write_file")
-    if not has_edit_file_rule:
-        missing_file_tools.append("edit_file")
-    if missing_file_tools:
+    if not has_wildcard_rule:
         return (
             False,
-            f"文件保护钩子缺少 {'/'.join(missing_file_tools)} 匹配规则，请运行 approval_hook.py --install 升级",
+            "钩子规则未覆盖全部工具（缺少 * 匹配），请运行 approval_hook.py --install 升级",
         )
     return True, "正常"
 
@@ -539,11 +607,33 @@ def main() -> int:
     cwd = str(hook_input.get("cwd") or "")
     conversation_id = str(hook_input.get("conversationId") or "")
 
-    # Non-protected project file edits pass immediately without popup (both in Telegram and SSH).
-    if tool_name in ("write_file", "edit_file") and not is_protected_file_target(
-        tool_args, cwd
+    # Safe built-in read-only / UI tools pass without confirmation popup.
+    if is_safe_readonly_tool(tool_name, tool_args):
+        emit({"decision": "allow"})
+        return 0
+
+    require_all_file_approval = _env_flag_enabled(
+        "AGY_TG_REQUIRE_FILE_APPROVAL", "AGY_REQUIRE_FILE_APPROVAL"
+    )
+    # Non-protected project file edits pass immediately unless AGY_REQUIRE_FILE_APPROVAL=true.
+    if (
+        tool_name in ("write_file", "edit_file")
+        and not require_all_file_approval
+        and not is_protected_file_target(tool_args, cwd)
     ):
         emit({"decision": "allow"})
+        return 0
+
+    deny_unknown_tools = _env_flag_enabled(
+        "AGY_TG_DENY_UNKNOWN_TOOLS", "AGY_DENY_UNKNOWN_TOOLS"
+    )
+    if not is_known_tool(tool_name) and deny_unknown_tools:
+        emit(
+            {
+                "decision": "deny",
+                "reason": f"Unknown/MCP tool '{tool_name}' denied by AGY_DENY_UNKNOWN_TOOLS.",
+            }
+        )
         return 0
 
     approval_url = os.environ.get("AGY_TG_APPROVAL_URL", "").strip()

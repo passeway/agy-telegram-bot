@@ -16,7 +16,7 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 
 from agy_telemetry import _h, approval_command_key
-from approval_hook import extract_file_target_path
+from approval_hook import extract_file_target_path, is_known_tool
 from audit_log import ApprovalAuditLog
 from session_runtime import PendingApproval
 
@@ -317,6 +317,7 @@ class ApprovalBridge:
         path_env: str | None = None,
     ) -> dict[str, str]:
         is_file_edit = tool_name in ("write_file", "edit_file")
+        is_run_command = tool_name == "run_command"
         if is_file_edit:
             target_path = extract_file_target_path(tool_args)
             if not target_path:
@@ -333,12 +334,12 @@ class ApprovalBridge:
                 )
                 return {"decision": "deny", "reason": reason}
             command = ""
-            summary = f"{tool_name} 修改受控安全文件"
+            summary = f"{tool_name} 修改受控或需审批文件"
             bypass_sandbox = False
             display_cmd = f"[{tool_name}] {target_path}"
             allow_key = None
-            card_title = "▎<b>请求授权修改受控文件</b>"
-        else:
+            card_title = "▎<b>请求授权修改文件</b>"
+        elif is_run_command:
             command = str(
                 tool_args.get("CommandLine")
                 or tool_args.get("command")
@@ -357,6 +358,18 @@ class ApprovalBridge:
                 path_env=path_env,
             )
             card_title = "▎<b>请求授权执行命令</b>"
+        else:
+            command = ""
+            bypass_sandbox = False
+            allow_key = None
+            serialized = json.dumps(tool_args, ensure_ascii=False)
+            display_cmd = f"[{tool_name}] {serialized}"
+            if is_known_tool(tool_name):
+                summary = f"内置高风险工具调用: {tool_name}"
+                card_title = "▎<b>请求授权调用高风险工具</b>"
+            else:
+                summary = f"⚠️ 外部/未知工具（MCP 或新工具）: {tool_name}"
+                card_title = "▎<b>请求授权调用外部/未知工具</b>"
 
         if allow_key and allow_key in self.session_allowed_cmds.get(chat_id, set()):
             logger.info(
