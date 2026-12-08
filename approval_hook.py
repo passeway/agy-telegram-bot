@@ -551,8 +551,17 @@ def main() -> int:
     raw_chat_id = os.environ.get("AGY_TG_CHAT_ID", "").strip()
 
     # Outside agy-telegram-bot (e.g. direct SSH terminal agy), ask user normally with Always Allow cache.
-    if not approval_url or not approval_token or not raw_chat_id:
+    if not approval_url and not approval_token and not raw_chat_id:
         emit({"decision": "ask"})
+        return 0
+
+    if not approval_url or not approval_token or not raw_chat_id:
+        emit(
+            {
+                "decision": "deny",
+                "reason": "Incomplete Telegram approval environment configuration.",
+            }
+        )
         return 0
 
     try:

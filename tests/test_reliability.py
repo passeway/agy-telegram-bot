@@ -1205,6 +1205,126 @@ class TestReliabilityHardening(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_partial_telegram_env_single_media_stop_and_midsend_approval_cancel(self) -> None:
+        import subprocess
+        import sys
+        from approval_bridge import ApprovalBridge
+
+        # 1. Partial AGY_TG_* approval env fails closed with "deny" (all empty -> "ask")
+        hook_script = Path(__file__).resolve().parent.parent / "approval_hook.py"
+        hook_stdin = json.dumps(
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}
+        )
+        partial_env = {
+            "PATH": "/usr/bin:/bin",
+            "AGY_TG_APPROVAL_URL": "http://127.0.0.1:1/approve",
+            "AGY_TG_APPROVAL_TOKEN": "",
+            "AGY_TG_CHAT_ID": "42",
+        }
+        proc_partial = subprocess.run(
+            [sys.executable, str(hook_script)],
+            input=hook_stdin,
+            capture_output=True,
+            text=True,
+            env=partial_env,
+            timeout=5,
+        )
+        self.assertEqual(proc_partial.returncode, 0)
+        self.assertEqual(json.loads(proc_partial.stdout.strip())["decision"], "deny")
+
+        ssh_env = {"PATH": "/usr/bin:/bin"}
+        proc_ssh = subprocess.run(
+            [sys.executable, str(hook_script)],
+            input=hook_stdin,
+            capture_output=True,
+            text=True,
+            env=ssh_env,
+            timeout=5,
+        )
+        self.assertEqual(proc_ssh.returncode, 0)
+        self.assertEqual(json.loads(proc_ssh.stdout.strip())["decision"], "ask")
+
+        # 2. Single-file download cancelled mid-flight by /stop must not invoke execute_prompt
+        old_upload_dir = bot_mod.UPLOAD_DIR
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                bot_mod.UPLOAD_DIR = Path(tmp) / "uploads"
+                bot = AgyTelegramBot()
+                bot.execute_prompt = AsyncMock()  # type: ignore[method-assign]
+
+                async def _run_media_and_bridge() -> None:
+                    dl_gate = asyncio.Event()
+
+                    async def _slow_get() -> object:
+                        async def _dl(custom_path: str) -> None:
+                            await dl_gate.wait()
+                            Path(custom_path).write_bytes(b"pdf")
+
+                        return SimpleNamespace(download_to_drive=_dl)
+
+                    owner = SimpleNamespace(id=42, username="owner")
+                    priv_chat = SimpleNamespace(id=42, type="private")
+                    doc_msg = SimpleNamespace(
+                        message_id=401,
+                        media_group_id=None,
+                        document=SimpleNamespace(
+                            file_size=1024, file_name="report.pdf", get_file=_slow_get
+                        ),
+                        photo=None,
+                        caption="总结文档",
+                        reply_text=AsyncMock(),
+                    )
+                    doc_upd = SimpleNamespace(
+                        effective_user=owner,
+                        effective_chat=priv_chat,
+                        effective_message=doc_msg,
+                    )
+                    t_dl = asyncio.create_task(bot.on_media(doc_upd, SimpleNamespace()))
+                    await asyncio.sleep(0.02)
+
+                    stop_msg = SimpleNamespace(reply_text=AsyncMock())
+                    stop_upd = SimpleNamespace(
+                        effective_user=owner,
+                        effective_chat=priv_chat,
+                        effective_message=stop_msg,
+                    )
+                    await bot.cmd_stop(stop_upd, SimpleNamespace())
+                    self.assertIn("取消 1 组待处理媒体附件", stop_msg.reply_text.call_args.args[0])
+
+                    dl_gate.set()
+                    await t_dl
+                    bot.execute_prompt.assert_not_awaited()
+
+                    # 3. cancel_for_chat during send_message immediately clears stale buttons on returned card
+                    send_gate = asyncio.Event()
+                    sent_card = SimpleNamespace(message_id=88, edit_text=AsyncMock())
+
+                    async def _slow_send_card(**_kwargs: object) -> object:
+                        await send_gate.wait()
+                        return sent_card
+
+                    bridge = ApprovalBridge(allowed_users={42}, approval_timeout=5.0)
+                    bridge.bind_bot(SimpleNamespace(send_message=_slow_send_card))
+                    req_task = asyncio.create_task(
+                        bridge.request_telegram_approval(
+                            chat_id=42,
+                            tool_name="run_command",
+                            tool_args={"CommandLine": "rm -rf /tmp/x"},
+                            cwd="/root",
+                        )
+                    )
+                    await asyncio.sleep(0.02)
+                    await bridge.cancel_for_chat(42)
+                    send_gate.set()
+                    decision = await req_task
+                    self.assertEqual(decision["decision"], "deny")
+                    sent_card.edit_text.assert_awaited_once()
+                    self.assertIsNone(sent_card.edit_text.call_args.kwargs["reply_markup"])
+
+                asyncio.run(_run_media_and_bridge())
+        finally:
+            bot_mod.UPLOAD_DIR = old_upload_dir
+
 
 if __name__ == "__main__":
     unittest.main()

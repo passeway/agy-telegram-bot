@@ -498,8 +498,21 @@ class MessagingMixin:
             return
         await self.execute_prompt(update, context, prompt)
 
+    def _get_media_cancel_gen(self: Any, chat_id: int) -> int:
+        gens = getattr(self, "_media_cancel_gen", None)
+        if gens is None:
+            gens = {}
+            self._media_cancel_gen = gens
+        return int(gens.get(chat_id, 0))
+
     def _cancel_chat_media_groups(self: Any, chat_id: int) -> int:
-        """Cancel all pending/downloading media-group batches for chat_id and block late arrivals."""
+        """Cancel all pending/downloading media-group batches and single-file downloads for chat_id."""
+        gens = getattr(self, "_media_cancel_gen", None)
+        if gens is None:
+            gens = {}
+            self._media_cancel_gen = gens
+        gens[chat_id] = int(gens.get(chat_id, 0)) + 1
+
         cancelled_registry = getattr(self, "_cancelled_media_groups", None)
         if cancelled_registry is None:
             cancelled_registry = {}
@@ -519,6 +532,9 @@ class MessagingMixin:
                 self._media_groups.pop(key, None)
             if was_active:
                 cancelled_count += 1
+        inflight_single = getattr(self, "_inflight_single_media", None)
+        if isinstance(inflight_single, dict):
+            cancelled_count += max(0, int(inflight_single.get(chat_id, 0)))
         return cancelled_count
 
     async def _flush_media_group(self: Any, chat_id: int, group_id: str) -> None:
@@ -669,6 +685,15 @@ class MessagingMixin:
                 batch_ref.flush_task.cancel()
             batch_ref.in_flight += 1
 
+        single_cancel_gen: int | None = None
+        if not group_id:
+            single_cancel_gen = self._get_media_cancel_gen(chat_id)
+            inflight_single = getattr(self, "_inflight_single_media", None)
+            if inflight_single is None:
+                inflight_single = {}
+                self._inflight_single_media = inflight_single
+            inflight_single[chat_id] = int(inflight_single.get(chat_id, 0)) + 1
+
         try:
             tg_file = await file_obj.get_file()
             await tg_file.download_to_drive(custom_path=str(dest))
@@ -693,6 +718,14 @@ class MessagingMixin:
                 if caption:
                     batch_ref.captions.append(caption)
         finally:
+            if not group_id:
+                inflight_single = getattr(self, "_inflight_single_media", None)
+                if isinstance(inflight_single, dict):
+                    remaining = max(0, int(inflight_single.get(chat_id, 0)) - 1)
+                    if remaining:
+                        inflight_single[chat_id] = remaining
+                    else:
+                        inflight_single.pop(chat_id, None)
             if batch_ref is not None and group_id:
                 batch_ref.in_flight = max(0, batch_ref.in_flight - 1)
                 if batch_ref.in_flight == 0:
@@ -706,6 +739,11 @@ class MessagingMixin:
                         self._media_groups.pop((chat_id, str(group_id)), None)
 
         if group_id:
+            return
+        if (
+            single_cancel_gen is not None
+            and self._get_media_cancel_gen(chat_id) != single_cancel_gen
+        ):
             return
 
         caption = (getattr(msg, "caption", None) or "").strip()

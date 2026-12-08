@@ -461,6 +461,22 @@ class ApprovalBridge:
             mid = getattr(pending.message, "message_id", None)
             if isinstance(mid, int):
                 self.last_prompt_message_id[chat_id] = mid
+            if future.done() and pending.message is not None:
+                cancel_reason = (
+                    future.result().get("reason")
+                    if not future.cancelled() and isinstance(future.result(), dict)
+                    else "任务已取消，授权请求作废"
+                ) or "任务已取消，授权请求作废"
+                try:
+                    await pending.message.edit_text(
+                        f"<b>🛑 {_h(cancel_reason)}</b>\n"
+                        f"<pre><code>{_h(display_cmd[:1000])}</code></pre>",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=None,
+                    )
+                except TelegramError:
+                    pass
+                return future.result()
         except TelegramError as exc:
             self.pending_approvals.pop(request_id, None)
             logger.warning("Failed to send Telegram approval prompt: %s", exc)
