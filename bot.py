@@ -318,15 +318,43 @@ class AgyTelegramBot(
 
     def is_allowed(self, update: Update) -> bool:
         user = update.effective_user
-        if user and user.id in self.allowed_users:
-            return True
-        if user:
+        chat = getattr(update, "effective_chat", None)
+        if not user or user.id not in self.allowed_users:
+            if user:
+                logger.warning(
+                    "Blocked unauthorized Telegram user id=%s username=%s",
+                    user.id,
+                    user.username,
+                )
+            return False
+        if chat is None:
             logger.warning(
-                "Blocked unauthorized Telegram user id=%s username=%s",
+                "Blocked Telegram update without effective_chat for user id=%s",
                 user.id,
-                user.username,
             )
-        return False
+            return False
+        raw_type = getattr(chat, "type", None)
+        if raw_type is not None:
+            chat_type = str(
+                raw_type.value if hasattr(raw_type, "value") else raw_type
+            ).lower()
+            if chat_type != "private":
+                logger.warning(
+                    "Blocked non-private Telegram chat type=%s chat_id=%s user_id=%s",
+                    chat_type,
+                    getattr(chat, "id", None),
+                    user.id,
+                )
+                return False
+        chat_id = getattr(chat, "id", None)
+        if not isinstance(chat_id, int) or chat_id != user.id:
+            logger.warning(
+                "Blocked mismatched Telegram chat_id=%s for private user_id=%s",
+                chat_id,
+                user.id,
+            )
+            return False
+        return True
 
     async def on_approval_callback(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -669,32 +697,38 @@ class AgyTelegramBot(
                 and not state.final_result
                 and not state.assistant_chunks
             ):
-                if ctx_stats is None:
-                    ctx_stats = await asyncio.to_thread(
-                        read_context_stats, cfg.conversation_id
-                    )
-                if (
-                    ctx_stats
-                    and ctx_stats.compacted_after_last_call
-                    and ctx_stats.pre_compact_context_tokens > 0
-                ):
+                if state.checkpoint_failed:
                     final_text = (
-                        "✅ **会话上下文已压缩**\n\n"
-                        f"> 上下文已从 `{format_tokens(ctx_stats.pre_compact_context_tokens)}` "
-                        f"压缩至摘要 `~{format_tokens(ctx_stats.context_tokens)}`，核心工作记忆已保留。"
-                    )
-                elif state.saw_checkpoint or (
-                    ctx_stats and ctx_stats.compacted_after_last_call
-                ):
-                    final_text = (
-                        "✅ **会话上下文已压缩**\n\n"
-                        "> 历史对话已归纳为检查点摘要，核心工作记忆已保留。"
+                        "⚠️ **上下文压缩未完成**\n\n"
+                        "> 压缩检查点步骤异常失败，上下文可能未被压缩；请发送 /context 核对或稍后重试。"
                     )
                 else:
-                    final_text = (
-                        "⚠️ **压缩结果未能确认**\n\n"
-                        "> 本轮未收到压缩输出，也未检测到新的检查点记录；请发送 /context 核对当前上下文占用。"
-                    )
+                    if ctx_stats is None:
+                        ctx_stats = await asyncio.to_thread(
+                            read_context_stats, cfg.conversation_id
+                        )
+                    if (
+                        ctx_stats
+                        and ctx_stats.compacted_after_last_call
+                        and ctx_stats.pre_compact_context_tokens > 0
+                    ):
+                        final_text = (
+                            "✅ **会话上下文已压缩**\n\n"
+                            f"> 上下文已从 `{format_tokens(ctx_stats.pre_compact_context_tokens)}` "
+                            f"压缩至摘要 `~{format_tokens(ctx_stats.context_tokens)}`，核心工作记忆已保留。"
+                        )
+                    elif state.checkpoint_succeeded or (
+                        ctx_stats and ctx_stats.compacted_after_last_call
+                    ):
+                        final_text = (
+                            "✅ **会话上下文已压缩**\n\n"
+                            "> 历史对话已归纳为检查点摘要，核心工作记忆已保留。"
+                        )
+                    else:
+                        final_text = (
+                            "⚠️ **压缩结果未能确认**\n\n"
+                            "> 本轮未收到压缩输出，也未检测到新的检查点记录；请发送 /context 核对当前上下文占用。"
+                        )
 
             if state.oversized_events > 0:
                 if state.oversized_terminal and not state.done:
@@ -924,9 +958,9 @@ class AgyTelegramBot(
         try:
             await app.bot.set_my_commands(
                 list(BOT_COMMANDS),
-                scope=BotCommandScopeDefault(),
+                scope=BotCommandScopeAllPrivateChats(),
             )
-            logger.info("Registered %d Telegram bot commands.", len(BOT_COMMANDS))
+            logger.info("Registered %d Telegram bot commands (private chats only).", len(BOT_COMMANDS))
         except TelegramError as exc:
             logger.warning("Failed to register Telegram bot commands: %s", exc)
 

@@ -55,6 +55,8 @@ class StreamState:
     is_error: bool = False
     saw_checkpoint: bool = False
     checkpoint_active: bool = False
+    checkpoint_succeeded: bool = False
+    checkpoint_failed: bool = False
     saw_step_error: bool = False
     oversized_events: int = 0
     oversized_terminal: bool = False
@@ -127,9 +129,29 @@ class StreamState:
 
             if step_type == "checkpoint":
                 self.saw_checkpoint = True
-                new_active = step_state not in ("DONE", "ERROR", "CANCELLED", "CANCELED")
-                if self.checkpoint_active != new_active:
-                    self.checkpoint_active = new_active
+                if step_state in ("ERROR", "CANCELLED", "CANCELED"):
+                    self.checkpoint_failed = True
+                    self.checkpoint_succeeded = False
+                    self.saw_step_error = True
+                    if self.checkpoint_active:
+                        self.checkpoint_active = False
+                        changed = True
+                    err = step.get("error") or step.get("message")
+                    if isinstance(err, str) and err.strip():
+                        self.error_message = err.strip()
+                        self.is_error = True
+                        changed = True
+                    return changed
+                if step_state in ("DONE", "COMPLETED", "SUCCESS"):
+                    self.checkpoint_succeeded = True
+                    self.checkpoint_failed = False
+                    if self.checkpoint_active:
+                        self.checkpoint_active = False
+                        changed = True
+                    return changed
+                self.checkpoint_failed = False
+                if not self.checkpoint_active:
+                    self.checkpoint_active = True
                     changed = True
                 return changed
 
@@ -382,7 +404,11 @@ class StreamState:
             return body
         if self.error_message:
             return f"❌ 错误: {self.error_message}"
-        if self.saw_checkpoint:
+        if self.checkpoint_failed:
+            return "⚠️ 上下文压缩未完成（检查点步骤失败）。"
+        if self.checkpoint_succeeded or (
+            self.saw_checkpoint and not self.done and not self.checkpoint_active
+        ):
             return "✅ 会话上下文已压缩，核心记忆已保留。"
         if self.raw_lines:
             return "\n".join(self.raw_lines).strip()

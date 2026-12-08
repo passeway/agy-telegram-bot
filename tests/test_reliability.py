@@ -576,10 +576,54 @@ class TestReliabilityHardening(unittest.TestCase):
                 await bot._run_single_prompt(42, update, context, "/compact")
             self.assertIn("压缩结果未能确认", sent[-1])
 
-            # 2. saw_checkpoint=True -> confirmed success
-            ckpt_state = StreamState(
-                conversation_id="conv-compact-1", saw_checkpoint=True, done=True
+            # 1c. checkpoint ERROR followed by empty SUCCESS result must NEVER report compressed
+            err_ckpt_state = StreamState(conversation_id="conv-compact-1")
+            err_ckpt_state.feed_line(
+                '{"event":"step_update","step_update":{"step_type":"checkpoint","state":"RUNNING"}}'
             )
+            err_ckpt_state.feed_line(
+                '{"event":"step_update","step_update":{"step_type":"checkpoint","state":"ERROR"}}'
+            )
+            err_ckpt_state.feed_line('{"event":"result","result":{"status":"SUCCESS"}}')
+            self.assertTrue(err_ckpt_state.checkpoint_failed)
+            self.assertFalse(err_ckpt_state.checkpoint_succeeded)
+            self.assertNotIn("已压缩", err_ckpt_state.final_text())
+            stale_stats = ContextStats(
+                conversation_id="conv-compact-1",
+                last_input_tokens=4000,
+                pre_compact_context_tokens=60000,
+                compacted_after_last_call=True,
+            )
+            bot._run_turn = AsyncMock(return_value=(err_ckpt_state, False))  # type: ignore[method-assign]
+            with patch.object(bot_mod, "read_context_stats", return_value=stale_stats):
+                await bot._run_single_prompt(42, update, context, "/compact")
+            self.assertIn("上下文压缩未完成", sent[-1])
+            self.assertNotIn("已压缩", sent[-1])
+
+            # 1d. checkpoint RUNNING without DONE followed by empty SUCCESS -> unconfirmed
+            incomplete_ckpt = StreamState(conversation_id="conv-compact-1")
+            incomplete_ckpt.feed_line(
+                '{"event":"step_update","step_update":{"step_type":"checkpoint","state":"RUNNING"}}'
+            )
+            incomplete_ckpt.feed_line('{"event":"result","result":{"status":"SUCCESS"}}')
+            self.assertFalse(incomplete_ckpt.checkpoint_succeeded)
+            self.assertNotIn("已压缩", incomplete_ckpt.final_text())
+            bot._run_turn = AsyncMock(return_value=(incomplete_ckpt, False))  # type: ignore[method-assign]
+            with patch.object(bot_mod, "read_context_stats", return_value=None):
+                await bot._run_single_prompt(42, update, context, "/compact")
+            self.assertIn("压缩结果未能确认", sent[-1])
+
+            # 2. checkpoint RUNNING -> DONE -> confirmed success
+            ckpt_state = StreamState(conversation_id="conv-compact-1")
+            ckpt_state.feed_line(
+                '{"event":"step_update","step_update":{"step_type":"checkpoint","state":"RUNNING"}}'
+            )
+            ckpt_state.feed_line(
+                '{"event":"step_update","step_update":{"step_type":"checkpoint","state":"DONE"}}'
+            )
+            ckpt_state.feed_line('{"event":"result","result":{"status":"SUCCESS"}}')
+            self.assertTrue(ckpt_state.checkpoint_succeeded)
+            self.assertFalse(ckpt_state.checkpoint_failed)
             bot._run_turn = AsyncMock(return_value=(ckpt_state, False))  # type: ignore[method-assign]
             with patch.object(bot_mod, "read_context_stats", return_value=None):
                 await bot._run_single_prompt(42, update, context, "/compact")
@@ -599,6 +643,68 @@ class TestReliabilityHardening(unittest.TestCase):
             self.assertIn("60.0K", sent[-1])
 
         asyncio.run(_run())
+
+    def test_is_allowed_enforces_private_chat_only(self) -> None:
+        from telegram.constants import ChatType
+
+        bot = AgyTelegramBot()
+        owner = SimpleNamespace(id=42, username="owner")
+        stranger = SimpleNamespace(id=999, username="stranger")
+
+        # Allowed: whitelisted user in private chat (str or ChatType enum)
+        self.assertTrue(
+            bot.is_allowed(
+                SimpleNamespace(
+                    effective_user=owner,
+                    effective_chat=SimpleNamespace(id=42, type="private"),
+                )
+            )
+        )
+        self.assertTrue(
+            bot.is_allowed(
+                SimpleNamespace(
+                    effective_user=owner,
+                    effective_chat=SimpleNamespace(id=42, type=ChatType.PRIVATE),
+                )
+            )
+        )
+
+        # Blocked: whitelisted user in group / supergroup / channel / missing chat / mismatched chat_id
+        for bad_chat in (
+            SimpleNamespace(id=-100123456, type="group"),
+            SimpleNamespace(id=-100999888, type=ChatType.SUPERGROUP),
+            SimpleNamespace(id=-100777666, type="channel"),
+            SimpleNamespace(id=-42),
+            SimpleNamespace(id=999, type="private"),
+            None,
+        ):
+            self.assertFalse(
+                bot.is_allowed(
+                    SimpleNamespace(effective_user=owner, effective_chat=bad_chat)
+                ),
+                msg=f"Expected non-private chat {bad_chat!r} to be blocked",
+            )
+
+        # Blocked: unauthorized user even in private chat
+        self.assertFalse(
+            bot.is_allowed(
+                SimpleNamespace(
+                    effective_user=stranger,
+                    effective_chat=SimpleNamespace(id=999, type="private"),
+                )
+            )
+        )
+
+        # End-to-end handler check: owner message in a group chat is silently ignored
+        bot.execute_prompt = AsyncMock()  # type: ignore[method-assign]
+        group_upd = SimpleNamespace(
+            effective_user=owner,
+            effective_chat=SimpleNamespace(id=-100123456, type="supergroup"),
+            effective_message=SimpleNamespace(text="hello", reply_text=AsyncMock()),
+        )
+        asyncio.run(bot.on_text(group_upd, SimpleNamespace()))
+        bot.execute_prompt.assert_not_awaited()
+        group_upd.effective_message.reply_text.assert_not_awaited()
 
 
 if __name__ == "__main__":
