@@ -355,6 +355,251 @@ class TestReliabilityHardening(unittest.TestCase):
 
         asyncio.run(_run_retry())
 
+    def test_partial_output_error_and_failed_result_never_hide_failure(self) -> None:
+        from stream_parser import StreamState
+
+        # 1. Partial assistant output followed by error event keeps partial text AND error
+        s1 = StreamState()
+        s1.feed_line(
+            '{"event":"step_update","step_update":{"step_type":"agent_response","state":"RUNNING","text_delta":"已完成第一步"}}'
+        )
+        s1.feed_line('{"event":"error","error":{"message":"Upstream disconnected"}}')
+        out1 = s1.final_text()
+        self.assertTrue(s1.is_error)
+        self.assertIn("已完成第一步", out1)
+        self.assertIn("❌ 错误: Upstream disconnected", out1)
+
+        # 2. FAILED result carrying partial text + explicit error keeps both
+        s2 = StreamState()
+        s2.feed_line(
+            '{"event":"result","result":{"status":"FAILED","response":"部分结果","error":"Quota limit"}}'
+        )
+        out2 = s2.final_text()
+        self.assertTrue(s2.is_error)
+        self.assertIn("部分结果", out2)
+        self.assertIn("❌ 错误: Quota limit", out2)
+
+        # 3. FAILED result carrying partial text WITHOUT error string still marks failure
+        s3 = StreamState()
+        s3.feed_line(
+            '{"event":"result","result":{"status":"FAILED","text":"半截输出"}}'
+        )
+        out3 = s3.final_text()
+        self.assertTrue(s3.is_error)
+        self.assertIn("半截输出", out3)
+        self.assertIn("❌ 执行失败", out3)
+
+        # 4. Mid-turn step error followed by SUCCESS result clears transient error
+        s4 = StreamState()
+        s4.feed_line(
+            '{"event":"step_update","step_update":{"step_type":"run_command","state":"ERROR","error":"transient fail"}}'
+        )
+        self.assertTrue(s4.is_error)
+        s4.feed_line(
+            '{"event":"result","result":{"status":"SUCCESS","response":"已自动恢复完成"}}'
+        )
+        self.assertFalse(s4.is_error)
+        self.assertEqual(s4.final_text(), "已自动恢复完成")
+
+    def test_oversized_terminal_result_with_open_stream_never_hangs(self) -> None:
+        bot = AgyTelegramBot()
+        self.assertEqual(bot.turn_idle_timeout, 0.0)
+
+        async def _run() -> None:
+            orig_readline = bot_mod._readline_safe
+
+            async def small_limit_readline(stream: asyncio.StreamReader, **kwargs: object) -> bytes:
+                return await orig_readline(stream, max_bytes=200, raise_on_overflow=True)
+
+            # Case A: Oversized result (head key) with stream kept open (no EOF) ends immediately
+            for label, payload in (
+                ("head-key", b'{"event":"result","result":"' + (b"R" * 1200) + b'"}\n'),
+                ("tail-key", b'{"result":"' + (b"T" * 1200) + b'","event":"result"}\n'),
+            ):
+                reader = asyncio.StreamReader(limit=256)
+                reader.feed_data(
+                    '{"event":"step_update","step_update":{"step_type":"agent_response","state":"RUNNING","text_delta":"前段内容"}}\n'.encode(
+                        "utf-8"
+                    )
+                )
+                reader.feed_data(payload)
+                # Intentionally do NOT call reader.feed_eof() to simulate persistent alive agy session!
+
+                fake_session = SimpleNamespace(
+                    alive=True,
+                    proc=SimpleNamespace(stdout=reader, returncode=None),
+                    stderr_lines=[],
+                    send_turn=AsyncMock(),
+                    touch=lambda: None,
+                )
+                bot._get_or_start_session = AsyncMock(return_value=(fake_session, False))  # type: ignore[method-assign]
+                bot._close_session = AsyncMock()  # type: ignore[method-assign]
+                sent: list[str] = []
+
+                async def fake_send_final(_upd: object, _msg: object, text: str) -> None:
+                    sent.append(text)
+
+                bot.send_final_reply = fake_send_final  # type: ignore[method-assign]
+                update = SimpleNamespace(
+                    effective_chat=SimpleNamespace(id=42),
+                    effective_message=SimpleNamespace(reply_text=AsyncMock()),
+                )
+                context = SimpleNamespace(bot=SimpleNamespace(send_chat_action=AsyncMock()))
+
+                with patch.object(bot_mod, "_readline_safe", side_effect=small_limit_readline):
+                    cancelled = await asyncio.wait_for(
+                        bot._run_single_prompt(42, update, context, f"test-{label}"),
+                        timeout=2.0,
+                    )
+
+                self.assertFalse(cancelled, msg=label)
+                bot._close_session.assert_not_awaited()
+                self.assertEqual(len(sent), 1, msg=label)
+                self.assertIn("前段内容", sent[0], msg=label)
+                self.assertIn("结束事件超出单行大小上限", sent[0], msg=label)
+
+            # Case B: Unclassified oversized event with open stream aborts and closes session instead of hanging
+            unclassified_reader = asyncio.StreamReader(limit=256)
+            unclassified_reader.feed_data(b'{"opaque_blob":"' + (b"U" * 1200) + b'"}\n')
+            fake_session_u = SimpleNamespace(
+                alive=True,
+                proc=SimpleNamespace(stdout=unclassified_reader, returncode=None),
+                stderr_lines=[],
+                send_turn=AsyncMock(),
+                touch=lambda: None,
+            )
+            bot._get_or_start_session = AsyncMock(return_value=(fake_session_u, False))  # type: ignore[method-assign]
+            bot._close_session = AsyncMock()  # type: ignore[method-assign]
+            sent_u: list[str] = []
+
+            async def fake_send_final_u(_upd: object, _msg: object, text: str) -> None:
+                sent_u.append(text)
+
+            bot.send_final_reply = fake_send_final_u  # type: ignore[method-assign]
+            with patch.object(bot_mod, "_readline_safe", side_effect=small_limit_readline):
+                await asyncio.wait_for(
+                    bot._run_single_prompt(42, update, context, "test-unclassified"),
+                    timeout=2.0,
+                )
+            bot._close_session.assert_awaited_once_with(42)
+            self.assertEqual(len(sent_u), 1)
+            self.assertIn("无法识别类型的超长流输出事件", sent_u[0])
+
+        asyncio.run(_run())
+
+    def test_progress_reply_telegram_error_does_not_kill_running_session(self) -> None:
+        bot = AgyTelegramBot()
+
+        async def _run() -> None:
+            reader = asyncio.StreamReader()
+            reader.feed_data(
+                '{"event":"step_update","step_update":{"step_type":"agent_response","state":"RUNNING","text_delta":"正在处理..."}}\n'.encode(
+                    "utf-8"
+                )
+            )
+            reader.feed_data('{"event":"result","result":"最终任务完成"}\n'.encode("utf-8"))
+            reader.feed_eof()
+
+            fake_session = SimpleNamespace(
+                alive=True,
+                proc=SimpleNamespace(stdout=reader, returncode=None),
+                stderr_lines=[],
+                send_turn=AsyncMock(),
+                touch=lambda: None,
+            )
+            bot._get_or_start_session = AsyncMock(return_value=(fake_session, False))  # type: ignore[method-assign]
+            bot._close_session = AsyncMock()  # type: ignore[method-assign]
+            # Progress preview uses safe_reply_md -> fails with TelegramError
+            bot.safe_reply_md = AsyncMock(side_effect=TelegramError("Bad Gateway"))  # type: ignore[method-assign]
+            sent: list[str] = []
+
+            async def fake_send_final(_upd: object, _msg: object, text: str) -> None:
+                sent.append(text)
+
+            bot.send_final_reply = fake_send_final  # type: ignore[method-assign]
+            update = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=42),
+                effective_message=SimpleNamespace(reply_text=AsyncMock()),
+            )
+            context = SimpleNamespace(bot=SimpleNamespace(send_chat_action=AsyncMock()))
+
+            cancelled = await bot._run_single_prompt(42, update, context, "do work")
+            self.assertFalse(cancelled)
+            bot.safe_reply_md.assert_awaited()
+            bot._close_session.assert_not_awaited()
+            self.assertEqual(sent, ["最终任务完成"])
+
+        asyncio.run(_run())
+
+    def test_compact_requires_evidence_before_reporting_success(self) -> None:
+        from agy_telemetry import ContextStats
+        from stream_parser import StreamState
+
+        bot = AgyTelegramBot()
+
+        async def _run() -> None:
+            cfg = bot.store.get(42)
+            cfg.conversation_id = "conv-compact-1"
+            bot.store.save()
+
+            update = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=42),
+                effective_message=SimpleNamespace(reply_text=AsyncMock()),
+            )
+            context = SimpleNamespace(bot=SimpleNamespace(send_chat_action=AsyncMock()))
+            bot._get_or_start_session = AsyncMock(  # type: ignore[method-assign]
+                return_value=(SimpleNamespace(alive=True), True)
+            )
+            bot.safe_reply_md = AsyncMock(return_value=SimpleNamespace(message_id=10))  # type: ignore[method-assign]
+            sent: list[str] = []
+
+            async def fake_send_final(_upd: object, _msg: object, text: str) -> None:
+                sent.append(text)
+
+            bot.send_final_reply = fake_send_final  # type: ignore[method-assign]
+
+            # 1. No text, no saw_checkpoint, no ctx_stats -> unconfirmed (NOT success!)
+            empty_state = StreamState(conversation_id="conv-compact-1", done=True)
+            bot._run_turn = AsyncMock(return_value=(empty_state, False))  # type: ignore[method-assign]
+            with patch.object(bot_mod, "read_context_stats", return_value=None):
+                await bot._run_single_prompt(42, update, context, "/compact")
+            self.assertIn("压缩结果未能确认", sent[-1])
+            self.assertNotIn("已压缩", sent[-1])
+
+            # 1b. Non-None ctx_stats with compacted_after_last_call=False -> still unconfirmed
+            stats_uncompacted = ContextStats(
+                conversation_id="conv-compact-1",
+                last_input_tokens=50000,
+                compacted_after_last_call=False,
+            )
+            with patch.object(bot_mod, "read_context_stats", return_value=stats_uncompacted):
+                await bot._run_single_prompt(42, update, context, "/compact")
+            self.assertIn("压缩结果未能确认", sent[-1])
+
+            # 2. saw_checkpoint=True -> confirmed success
+            ckpt_state = StreamState(
+                conversation_id="conv-compact-1", saw_checkpoint=True, done=True
+            )
+            bot._run_turn = AsyncMock(return_value=(ckpt_state, False))  # type: ignore[method-assign]
+            with patch.object(bot_mod, "read_context_stats", return_value=None):
+                await bot._run_single_prompt(42, update, context, "/compact")
+            self.assertIn("会话上下文已压缩", sent[-1])
+
+            # 3. compacted_after_last_call with token stats -> confirmed success with token summary
+            stats_ok = ContextStats(
+                conversation_id="conv-compact-1",
+                last_input_tokens=4000,
+                pre_compact_context_tokens=60000,
+                compacted_after_last_call=True,
+            )
+            bot._run_turn = AsyncMock(return_value=(empty_state, False))  # type: ignore[method-assign]
+            with patch.object(bot_mod, "read_context_stats", return_value=stats_ok):
+                await bot._run_single_prompt(42, update, context, "/compact")
+            self.assertIn("会话上下文已压缩", sent[-1])
+            self.assertIn("60.0K", sent[-1])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

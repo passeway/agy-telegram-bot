@@ -251,14 +251,89 @@ class BotStateStore:
         return self.chats[chat_id]
 
 
+_OVERFLOW_PREVIEW_BYTES = 4096
+_OVERFLOW_SCALAR_KV = (
+    r'"[^"\\]{1,64}"\s*:\s*(?:"[^"\\]{0,256}"|true|false|null|-?\d+(?:\.\d+)?)'
+)
+_OVERFLOW_HEAD_EVENT_RE = re.compile(
+    rf'^\{{\s*(?:{_OVERFLOW_SCALAR_KV}\s*,\s*)*"(?:event|type)"\s*:\s*"([A-Za-z0-9_.-]{{1,64}})"',
+    re.IGNORECASE,
+)
+_OVERFLOW_TAIL_EVENT_RE = re.compile(
+    rf'"(?:event|type)"\s*:\s*"([A-Za-z0-9_.-]{{1,64}})"\s*(?:,\s*{_OVERFLOW_SCALAR_KV}\s*)*\}}$',
+    re.IGNORECASE,
+)
+_OVERFLOW_ERROR_HINT_RE = re.compile(
+    r'"is_error"\s*:\s*true|"status"\s*:\s*"(?:ERROR|FAILED|CANCELLED|CANCELED)"',
+    re.IGNORECASE,
+)
+_TERMINAL_STREAM_EVENTS = frozenset({"result", "error"})
+_NON_TERMINAL_STREAM_EVENTS = frozenset(
+    {
+        "init",
+        "step_update",
+        "assistant",
+        "delta",
+        "message",
+        "text",
+        "content_block_delta",
+        "tool_use",
+        "tool_call",
+        "tool_result",
+        "tool_response",
+    }
+)
+
+
 class StreamLineTooLongError(ValueError):
     """Raised when a single stream-json line exceeds MAX_STREAM_LINE_BYTES after draining to newline/EOF."""
 
-    def __init__(self, bytes_read: int, limit_bytes: int) -> None:
+    def __init__(
+        self,
+        bytes_read: int,
+        limit_bytes: int,
+        *,
+        head_preview: bytes = b"",
+        tail_preview: bytes = b"",
+    ) -> None:
         self.bytes_read = bytes_read
         self.limit_bytes = limit_bytes
+        self.head_preview = head_preview
+        self.tail_preview = tail_preview
         super().__init__(
             f"Stream line exceeded limit ({bytes_read} bytes > {limit_bytes} bytes)"
+        )
+
+    @property
+    def event_kind(self) -> str | None:
+        """Best-effort top-level JSON event/type name extracted from bounded head/tail previews."""
+        head_text = self.head_preview.decode("utf-8", errors="replace").lstrip()
+        m = _OVERFLOW_HEAD_EVENT_RE.match(head_text)
+        if m:
+            return m.group(1).lower()
+        tail_text = self.tail_preview.decode("utf-8", errors="replace").rstrip()
+        m = _OVERFLOW_TAIL_EVENT_RE.search(tail_text)
+        if m:
+            return m.group(1).lower()
+        return None
+
+    @property
+    def is_terminal_event(self) -> bool:
+        return self.event_kind in _TERMINAL_STREAM_EVENTS
+
+    @property
+    def is_known_non_terminal_event(self) -> bool:
+        return self.event_kind in _NON_TERMINAL_STREAM_EVENTS
+
+    @property
+    def has_error_hint(self) -> bool:
+        if self.event_kind == "error":
+            return True
+        head_text = self.head_preview.decode("utf-8", errors="replace")
+        tail_text = self.tail_preview.decode("utf-8", errors="replace")
+        return bool(
+            _OVERFLOW_ERROR_HINT_RE.search(head_text)
+            or _OVERFLOW_ERROR_HINT_RE.search(tail_text)
         )
 
 
@@ -270,8 +345,20 @@ async def _readline_safe(
 ) -> bytes:
     """Read one line from StreamReader, draining oversized lines cleanly to newline/EOF."""
     chunks: list[bytes] = []
+    head_buf = bytearray()
+    tail_buf = bytearray()
     total_bytes = 0
     overflowed = False
+
+    def _append_tail(data: bytes) -> None:
+        if not data:
+            return
+        if len(data) >= _OVERFLOW_PREVIEW_BYTES:
+            tail_buf[:] = data[-_OVERFLOW_PREVIEW_BYTES:]
+        else:
+            tail_buf.extend(data)
+            if len(tail_buf) > _OVERFLOW_PREVIEW_BYTES:
+                del tail_buf[:-_OVERFLOW_PREVIEW_BYTES]
 
     def _accumulate(part: bytes) -> None:
         nonlocal total_bytes, overflowed
@@ -281,9 +368,20 @@ async def _readline_safe(
         if not overflowed:
             if total_bytes > max_bytes:
                 overflowed = True
+                for existing in chunks:
+                    if len(head_buf) < _OVERFLOW_PREVIEW_BYTES:
+                        head_buf.extend(existing[: _OVERFLOW_PREVIEW_BYTES - len(head_buf)])
+                    _append_tail(existing)
                 chunks.clear()
+                if len(head_buf) < _OVERFLOW_PREVIEW_BYTES:
+                    head_buf.extend(part[: _OVERFLOW_PREVIEW_BYTES - len(head_buf)])
+                _append_tail(part)
             else:
                 chunks.append(part)
+        else:
+            if len(head_buf) < _OVERFLOW_PREVIEW_BYTES:
+                head_buf.extend(part[: _OVERFLOW_PREVIEW_BYTES - len(head_buf)])
+            _append_tail(part)
 
     while True:
         try:
@@ -305,7 +403,12 @@ async def _readline_safe(
 
     if overflowed:
         if raise_on_overflow:
-            raise StreamLineTooLongError(total_bytes, max_bytes)
+            raise StreamLineTooLongError(
+                total_bytes,
+                max_bytes,
+                head_preview=bytes(head_buf),
+                tail_preview=bytes(tail_buf),
+            )
         logger.warning(
             "Truncated oversized stream line (%d bytes > %d limit)",
             total_bytes,

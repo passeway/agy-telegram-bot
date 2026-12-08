@@ -57,6 +57,7 @@ class StreamState:
     checkpoint_active: bool = False
     saw_step_error: bool = False
     oversized_events: int = 0
+    oversized_terminal: bool = False
     done: bool = False
 
     @property
@@ -166,6 +167,9 @@ class StreamState:
             status = str(payload.get("status") or "").upper()
             if payload.get("is_error") or status in ("ERROR", "FAILED", "CANCELLED", "CANCELED"):
                 self.is_error = True
+            elif payload.get("is_error") is False or status in ("SUCCESS", "OK", "COMPLETED"):
+                self.is_error = False
+                self.error_message = None
 
             for key in ("response", "result", "text", "output"):
                 val = payload.get(key)
@@ -355,14 +359,30 @@ class StreamState:
 
     def final_text(self) -> str:
         """Return the best available final response text."""
+        body = ""
         if self.final_result and self.final_result.strip():
-            return self.final_result.strip()
-        joined = "".join(self.assistant_chunks).strip()
-        if joined:
-            return joined
+            body = self.final_result.strip()
+        else:
+            joined = "".join(self.assistant_chunks).strip()
+            if joined:
+                body = joined
+
+        if self.is_error:
+            err_detail = (self.error_message or "").strip()
+            err_line = (
+                f"❌ 错误: {err_detail}"
+                if err_detail
+                else "❌ 执行失败（任务未正常完成）"
+            )
+            if body and body != err_detail:
+                return f"{body}\n\n{err_line}"
+            return err_line
+
+        if body:
+            return body
         if self.error_message:
             return f"❌ 错误: {self.error_message}"
-        if self.saw_checkpoint and not self.is_error:
+        if self.saw_checkpoint:
             return "✅ 会话上下文已压缩，核心记忆已保留。"
         if self.raw_lines:
             return "\n".join(self.raw_lines).strip()

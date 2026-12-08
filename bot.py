@@ -400,8 +400,38 @@ class AgyTelegramBot(
             except StreamLineTooLongError as exc:
                 last_activity_ts = time.monotonic()
                 state.oversized_events += 1
+                if exc.is_terminal_event:
+                    logger.warning(
+                        "Oversized terminal stream event (%s, %d bytes > %d limit) for chat=%s; ending turn.",
+                        exc.event_kind,
+                        exc.bytes_read,
+                        exc.limit_bytes,
+                        chat_id,
+                    )
+                    state.oversized_terminal = True
+                    if exc.has_error_hint:
+                        state.is_error = True
+                    state.active_tool = None
+                    state.checkpoint_active = False
+                    state.done = True
+                    session.touch()
+                    state.duration_seconds = time.monotonic() - turn_start
+                    return state, False
+                if not exc.is_known_non_terminal_event:
+                    logger.warning(
+                        "Unclassified oversized stream event (%d bytes > %d limit) for chat=%s; aborting turn to avoid hang.",
+                        exc.bytes_read,
+                        exc.limit_bytes,
+                        chat_id,
+                    )
+                    state.oversized_terminal = True
+                    state.active_tool = None
+                    state.checkpoint_active = False
+                    state.duration_seconds = time.monotonic() - turn_start
+                    return state, False
                 logger.warning(
-                    "Skipped oversized stream event (%d bytes > %d limit) for chat=%s",
+                    "Skipped oversized %s stream event (%d bytes > %d limit) for chat=%s",
+                    exc.event_kind,
                     exc.bytes_read,
                     exc.limit_bytes,
                     chat_id,
@@ -426,23 +456,32 @@ class AgyTelegramBot(
             if changed and (now - last_edit_ts) >= 1.5:
                 preview = state.progress_preview(verbose=cfg.verbose)
                 if preview and preview != last_preview:
-                    if status_msg_box[0] is None:
-                        if not self.approval_bridge.has_pending_for_chat(chat_id):
-                            status_msg_box[0] = await self.safe_reply_md(update, preview)
+                    try:
+                        if status_msg_box[0] is None:
+                            if not self.approval_bridge.has_pending_for_chat(chat_id):
+                                status_msg_box[0] = await self.safe_reply_md(update, preview)
+                                last_preview = preview
+                                last_edit_ts = now
+                        elif (
+                            not self.approval_bridge.has_pending_for_chat(chat_id)
+                            and self._is_above_approval_card(chat_id, status_msg_box[0])
+                        ):
+                            old_msg = status_msg_box[0]
+                            new_msg = await self.safe_reply_md(update, preview)
+                            status_msg_box[0] = new_msg
+                            await self._retire_old_status_msg(old_msg)
                             last_preview = preview
                             last_edit_ts = now
-                    elif (
-                        not self.approval_bridge.has_pending_for_chat(chat_id)
-                        and self._is_above_approval_card(chat_id, status_msg_box[0])
-                    ):
-                        old_msg = status_msg_box[0]
-                        status_msg_box[0] = await self.safe_reply_md(update, preview)
-                        await self._retire_old_status_msg(old_msg)
-                        last_preview = preview
-                        last_edit_ts = now
-                    else:
-                        await self.safe_edit(status_msg_box[0], preview)
-                        last_preview = preview
+                        else:
+                            await self.safe_edit(status_msg_box[0], preview)
+                            last_preview = preview
+                            last_edit_ts = now
+                    except TelegramError as exc:
+                        logger.warning(
+                            "Progress update failed for chat=%s (%s); continuing agy turn.",
+                            chat_id,
+                            exc,
+                        )
                         last_edit_ts = now
 
     async def execute_prompt(
@@ -525,9 +564,16 @@ class AgyTelegramBot(
                 return False
 
             if is_compact:
-                status_msg_box[0] = await self.safe_reply_md(
-                    update, "📦 正在压缩会话上下文，保留核心记忆..."
-                )
+                try:
+                    status_msg_box[0] = await self.safe_reply_md(
+                        update, "📦 正在压缩会话上下文，保留核心记忆..."
+                    )
+                except TelegramError as exc:
+                    logger.warning(
+                        "Initial /compact status reply failed for chat=%s (%s); continuing.",
+                        chat_id,
+                        exc,
+                    )
             if await _abort_if_cancelled():
                 was_cancelled = True
                 return True
@@ -637,17 +683,36 @@ class AgyTelegramBot(
                         f"> 上下文已从 `{format_tokens(ctx_stats.pre_compact_context_tokens)}` "
                         f"压缩至摘要 `~{format_tokens(ctx_stats.context_tokens)}`，核心工作记忆已保留。"
                     )
-                else:
+                elif state.saw_checkpoint or (
+                    ctx_stats and ctx_stats.compacted_after_last_call
+                ):
                     final_text = (
                         "✅ **会话上下文已压缩**\n\n"
                         "> 历史对话已归纳为检查点摘要，核心工作记忆已保留。"
                     )
+                else:
+                    final_text = (
+                        "⚠️ **压缩结果未能确认**\n\n"
+                        "> 本轮未收到压缩输出，也未检测到新的检查点记录；请发送 /context 核对当前上下文占用。"
+                    )
 
             if state.oversized_events > 0:
-                overflow_note = (
-                    f"⚠️ **提示**：本轮有 {state.oversized_events} 条流输出事件超出单行大小上限（8 MiB）"
-                    "已被跳过，可能缺失部分明细。"
-                )
+                if state.oversized_terminal and not state.done:
+                    await self._close_session(chat_id)
+                    overflow_note = (
+                        "⚠️ **提示**：本轮遇到无法识别类型的超长流输出事件（超过 8 MiB），"
+                        "为避免永久等待已中止本轮并重置会话，结果可能不完整。"
+                    )
+                elif state.oversized_terminal:
+                    overflow_note = (
+                        "⚠️ **提示**：本轮结束事件超出单行大小上限（8 MiB）已被截断，"
+                        "最终结果可能不完整。"
+                    )
+                else:
+                    overflow_note = (
+                        f"⚠️ **提示**：本轮有 {state.oversized_events} 条流输出事件超出单行大小上限（8 MiB）"
+                        "已被跳过，可能缺失部分明细。"
+                    )
                 if final_text == "(无输出)":
                     final_text = overflow_note
                 else:
@@ -662,7 +727,14 @@ class AgyTelegramBot(
                 if footer:
                     final_text = final_text + footer
 
-            await self.send_final_reply(update, status_msg_box[0], final_text)
+            try:
+                await self.send_final_reply(update, status_msg_box[0], final_text)
+            except TelegramError as exc:
+                logger.error(
+                    "Failed to deliver final reply for chat=%s after completed turn: %s",
+                    chat_id,
+                    exc,
+                )
             return False
 
         except asyncio.TimeoutError:
@@ -676,25 +748,28 @@ class AgyTelegramBot(
             timeout_label = (
                 f"{int(mins)} 分钟" if mins >= 1.0 and mins.is_integer() else f"{self.turn_idle_timeout:.0f} 秒"
             )
-            await self.send_final_reply(
-                update,
-                status_msg_box[0],
-                f"⏱️ **本轮任务已超时中止**\n\n> 连续 {timeout_label} 未收到 `agy` 输出，已自动终止卡死会话并释放队列；可直接重发任务或调整 `TURN_IDLE_TIMEOUT_MINUTES`。",
-            )
+            with suppress(TelegramError):
+                await self.send_final_reply(
+                    update,
+                    status_msg_box[0],
+                    f"⏱️ **本轮任务已超时中止**\n\n> 连续 {timeout_label} 未收到 `agy` 输出，已自动终止卡死会话并释放队列；可直接重发任务或调整 `TURN_IDLE_TIMEOUT_MINUTES`。",
+                )
             return False
         except FileNotFoundError:
-            await self.send_final_reply(
-                update,
-                status_msg_box[0],
-                f"❌ 找不到 agy 可执行文件: {self.agy_bin}\n请检查 .env 中的 AGY_BIN 配置。",
-            )
+            with suppress(TelegramError):
+                await self.send_final_reply(
+                    update,
+                    status_msg_box[0],
+                    f"❌ 找不到 agy 可执行文件: {self.agy_bin}\n请检查 .env 中的 AGY_BIN 配置。",
+                )
             return False
         except Exception as exc:
             logger.exception("Error while running agy")
             await self._close_session(chat_id)
-            await self.send_final_reply(
-                update, status_msg_box[0], f"❌ 执行失败: {exc}"
-            )
+            with suppress(TelegramError):
+                await self.send_final_reply(
+                    update, status_msg_box[0], f"❌ 执行失败: {exc}"
+                )
             return False
         finally:
             stop_typing.set()
