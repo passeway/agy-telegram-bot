@@ -42,9 +42,14 @@ PROTECTED_BOT_SUFFIXES = frozenset(
     {".py", ".pyw", ".pyc", ".pyo", ".pyd", ".so", ".pth", ".sh"}
 )
 _AUDIT_DISABLE_VALUES = frozenset({"off", "none", "false", "0"})
-_EXEC_HOOK_RE = re.compile(
-    r"\bexec\s+(?P<py>\"[^\"]+\"|'[^']+'|[^\s;]+)\s+(?P<script>\"[^\"]+\"|'[^']+'|[^\s;]+)"
+_HOOK_CALL_RE = re.compile(
+    r"""(?:\bexec\s+|then\s+)(?P<py>'[^']+'|"[^"]+"|[^\s;]+)\s+(?P<script>'[^']+'|"[^"]+"|[^\s;]+)"""
 )
+
+
+def _shell_single_quote(value: str) -> str:
+    """Wrap a path in POSIX single quotes so spaces and shell metacharacters are never expanded."""
+    return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
 def _strip_shell_quotes(token: str) -> str:
@@ -52,6 +57,24 @@ def _strip_shell_quotes(token: str) -> str:
     if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
         return val[1:-1]
     return val
+
+
+def _path_variants(path: Path) -> set[Path]:
+    """Return both lexical (symlink-preserving) and resolved forms of a path."""
+    variants: set[Path] = set()
+    try:
+        variants.add(Path(os.path.normpath(str(path))))
+    except OSError:
+        variants.add(path)
+    try:
+        variants.add(path.resolve())
+    except OSError:
+        pass
+    return variants
+
+
+def _is_same_or_under(target: Path, parent: Path) -> bool:
+    return target == parent or parent in target.parents
 
 
 def _read_env_value_from_file(env_path: Path, target_key: str) -> str | None:
@@ -115,11 +138,49 @@ def _resolve_protected_audit_paths(app_dir: Path) -> set[Path]:
             base.with_name(base.name + ".1"),
             base.with_name(base.name + ".lock"),
         ):
-            try:
-                paths.add(sibling.resolve())
-            except OSError:
-                paths.add(sibling)
+            paths.update(_path_variants(sibling))
     return paths
+
+
+def _resolve_protected_launcher_paths(
+    app_dir: Path, home_dir: Path | None = None
+) -> tuple[set[Path], set[Path]]:
+    """Return (protected_dirs, protected_files) covering agy / agy-tg launchers."""
+    home = home_dir if home_dir is not None else Path.home()
+    dirs: set[Path] = set()
+    files: set[Path] = set()
+
+    ipv4_dir = home / ".local" / "agy-ipv4-bin"
+    dirs.update(_path_variants(ipv4_dir))
+
+    fixed_launchers = (
+        ipv4_dir / "agy",
+        home / ".local" / "bin" / "agy",
+        home / ".local" / "bin" / "agy-tg",
+    )
+    for launcher in fixed_launchers:
+        files.update(_path_variants(launcher))
+
+    dynamic_bins: list[str] = []
+    for raw in (
+        os.environ.get("AGY_TG_AGY_BIN"),
+        os.environ.get("AGY_BIN"),
+        _read_env_value_from_file(app_dir / ".env", "AGY_BIN"),
+        shutil.which("agy"),
+    ):
+        if raw and raw.strip():
+            dynamic_bins.append(raw.strip())
+
+    for raw_bin in dynamic_bins:
+        p = Path(raw_bin).expanduser()
+        if not p.is_absolute():
+            found = shutil.which(raw_bin)
+            if not found:
+                continue
+            p = Path(found)
+        files.update(_path_variants(p))
+
+    return dirs, files
 
 
 def emit(payload: dict[str, Any]) -> None:
@@ -128,9 +189,12 @@ def emit(payload: dict[str, Any]) -> None:
 
 
 def is_protected_file_target(
-    tool_args: dict[str, Any], cwd: str, app_dir: Path | None = None
+    tool_args: dict[str, Any],
+    cwd: str,
+    app_dir: Path | None = None,
+    home_dir: Path | None = None,
 ) -> bool:
-    """Return True if a write_file/edit_file call targets a security-critical config or bot runtime file."""
+    """Return True if a write_file/edit_file call targets a security-critical config, runtime, or launcher file."""
     raw_path = str(
         tool_args.get("Path")
         or tool_args.get("path")
@@ -144,53 +208,82 @@ def is_protected_file_target(
     candidate = Path(raw_path).expanduser()
     if not candidate.is_absolute():
         candidate = base_cwd / candidate
+
+    lexical = Path(os.path.normpath(str(candidate)))
     try:
         resolved = candidate.resolve()
     except OSError:
         return True
 
-    fname = resolved.name
-    if fname == ".env" or (fname.startswith(".env.") and fname != ".env.example"):
-        return True
-    if fname == "hooks.json" or fname.endswith(".service"):
-        return True
+    target_paths = (lexical, resolved)
 
-    gemini_dir = (Path.home() / ".gemini").resolve()
-    if resolved == gemini_dir or gemini_dir in resolved.parents:
-        return True
+    home = home_dir if home_dir is not None else Path.home()
+    gemini_variants = _path_variants(home / ".gemini")
 
-    protected_dir = (app_dir if app_dir is not None else BOT_APP_DIR).resolve()
-    for subdir_name in (".venv", ".git", "handlers", "services", "telemetry", "ui"):
-        sub_dir = protected_dir / subdir_name
-        if resolved == sub_dir or sub_dir in resolved.parents:
+    raw_app_dir = app_dir if app_dir is not None else BOT_APP_DIR
+    app_dir_variants = _path_variants(raw_app_dir)
+    protected_subdirs: list[Path] = []
+    for base_dir in app_dir_variants:
+        for subdir_name in (
+            ".venv",
+            ".git",
+            "__pycache__",
+            "handlers",
+            "services",
+            "telemetry",
+            "ui",
+        ):
+            protected_subdirs.append(base_dir / subdir_name)
+
+    protected_audit_paths = _resolve_protected_audit_paths(raw_app_dir.resolve())
+    launcher_dirs, launcher_files = _resolve_protected_launcher_paths(
+        raw_app_dir.resolve(), home_dir=home
+    )
+
+    for target in target_paths:
+        fname = target.name
+        if fname == ".env" or (fname.startswith(".env.") and fname != ".env.example"):
             return True
-
-    if resolved in _resolve_protected_audit_paths(protected_dir):
-        return True
-
-    if resolved.parent == protected_dir:
-        if (
-            fname in PROTECTED_BOT_FILENAMES
-            or fname.startswith("approval_audit.jsonl")
-            or resolved.suffix.lower() in PROTECTED_BOT_SUFFIXES
+        if fname == "hooks.json" or fname.endswith(".service"):
+            return True
+        if any(_is_same_or_under(target, gdir) for gdir in gemini_variants):
+            return True
+        if any(_is_same_or_under(target, sdir) for sdir in protected_subdirs):
+            return True
+        if target in protected_audit_paths:
+            return True
+        if target in launcher_files or any(
+            _is_same_or_under(target, ldir) for ldir in launcher_dirs
         ):
             return True
+        if target.parent in app_dir_variants:
+            if (
+                fname in PROTECTED_BOT_FILENAMES
+                or fname.startswith("approval_audit.jsonl")
+                or target.suffix.lower() in PROTECTED_BOT_SUFFIXES
+            ):
+                return True
 
     return False
 
 
 def build_hook_entry(python_bin: str | Path, hook_script: str | Path) -> dict[str, Any]:
-    """Build the `telegram-approval` hook block for `~/.gemini/config/hooks.json`."""
+    """Build a fail-closed `telegram-approval` hook block for `~/.gemini/config/hooks.json`."""
+    py_q = _shell_single_quote(str(python_bin))
+    script_q = _shell_single_quote(str(hook_script))
+    invoke_fail_closed = (
+        f"if [ -x {py_q} ] && [ -f {script_q} ]; then "
+        f"{py_q} {script_q} || printf '{{\"decision\":\"deny\",\"reason\":\"Approval hook execution failed.\"}}\\n'; "
+        f"else printf '{{\"decision\":\"deny\",\"reason\":\"Approval hook runtime missing.\"}}\\n'; fi"
+    )
     run_cmd = (
-        f'if [ -n "$AGY_TG_APPROVAL_URL" ]; then exec {python_bin} {hook_script}; '
+        f'if [ -n "$AGY_TG_APPROVAL_URL" ]; then {invoke_fail_closed}; '
         'elif [ "$AGY_TG_SKIP_PERMS" = "1" ]; then printf \'{"decision":"allow"}\\n\'; '
         'else printf \'{"decision":"ask"}\\n\'; fi'
     )
     edit_cmd = (
-        f'if [ -n "$AGY_TG_APPROVAL_URL" ]; then exec {python_bin} {hook_script}; '
-        'elif [ "$AGY_TG_SKIP_PERMS" = "1" ]; then printf \'{"decision":"allow"}\\n\'; '
-        f'elif [ -x "{python_bin}" ]; then exec {python_bin} {hook_script}; '
-        'else printf \'{"decision":"allow"}\\n\'; fi'
+        'if [ "$AGY_TG_SKIP_PERMS" = "1" ]; then printf \'{"decision":"allow"}\\n\'; '
+        f"else {invoke_fail_closed}; fi"
     )
     return {
         "enabled": True,
@@ -251,10 +344,14 @@ def merge_hooks_json(
 
 
 def _validate_hook_command_paths(cmd: str) -> tuple[bool, str]:
-    """Verify every `exec <python> <approval_hook.py>` in a hook command points to valid files."""
-    matches = list(_EXEC_HOOK_RE.finditer(cmd))
+    """Verify hook command uses fail-closed deny fallback and points to valid Python & hook script."""
+    if '"decision":"deny"' not in cmd:
+        return False, "钩子命令缺少 fail-closed 拒绝兜底，请运行 approval_hook.py --install 升级"
+    if "else printf '{\"decision\":\"allow\"}\\n'" in cmd:
+        return False, "钩子命令包含不安全的 fail-open allow 兜底，请运行 approval_hook.py --install 升级"
+    matches = list(_HOOK_CALL_RE.finditer(cmd))
     if not matches:
-        return False, "钩子命令缺少有效的 exec <python> <approval_hook.py> 调用"
+        return False, "钩子命令缺少有效的 <python> <approval_hook.py> 调用"
     saw_hook = False
     for match in matches:
         py_raw = _strip_shell_quotes(match.group("py"))

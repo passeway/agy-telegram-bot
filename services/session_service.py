@@ -29,11 +29,21 @@ _BOT_PRIVATE_ENV_KEYS: frozenset[str] = frozenset(
         "TELEGRAM_BOT_TOKEN",
         "ALLOWED_USER_IDS",
         "TELEGRAM_PROXY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
         "ALLOW_UNSAFE_MODE",
         "AGY_SKIP_PERMISSIONS",
         "AGY_AUDIT_LOG",
+        "AGY_BIN",
         "AGY_TG_HOT_RESTART",
         "AGY_TG_PREV_ALLOW_UNSAFE",
+        "AGY_TG_PREV_ALLOWED_USERS",
+        "AGY_TG_PREV_AGY_BIN",
+        "AGY_TG_PREV_PATH",
     }
 )
 
@@ -102,6 +112,9 @@ class SessionServiceMixin:
                 env["AGY_TG_AUDIT_LOG"] = str(Path(audit_path).resolve())
             except OSError:
                 env["AGY_TG_AUDIT_LOG"] = str(audit_path)
+        agy_bin = getattr(self, "agy_bin", "")
+        if agy_bin:
+            env["AGY_TG_AGY_BIN"] = str(agy_bin)
         self.approval_bridge.inject_env(
             env,
             chat_id=chat_id,

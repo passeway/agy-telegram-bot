@@ -157,7 +157,7 @@ class TestApprovalCommandKey:
 
     def test_simple_allowed_command(self):
         key = approval_command_key("ls -la")
-        assert key == "ls"
+        assert key == "ls -la"
 
     def test_config_driven_git_requires_per_call_approval(self):
         assert approval_command_key("git status") is None
@@ -165,7 +165,7 @@ class TestApprovalCommandKey:
         assert approval_command_key("git log --oneline") is None
 
     def test_systemctl_subcommand(self):
-        assert approval_command_key("systemctl status nginx") == "systemctl status"
+        assert approval_command_key("systemctl status nginx") == "systemctl status nginx"
         assert approval_command_key("systemctl restart nginx") is None
 
     def test_docker_subcommand_requires_per_call_approval(self):
@@ -217,7 +217,7 @@ class TestApprovalCommandKey:
         assert approval_command_key("gh status") is None
         assert approval_command_key("gh pr merge 1") is None
         assert approval_command_key("gh -R owner/repo repo delete") is None
-        assert approval_command_key("journalctl -u agy-telegram-bot -n 20") == "journalctl"
+        assert approval_command_key("journalctl -u agy-telegram-bot -n 20") == "journalctl -u agy-telegram-bot -n 20"
         assert approval_command_key("journalctl --vacuum-size=10M") is None
 
     def test_versioned_interpreters_and_wrappers_return_none(self):
@@ -329,7 +329,7 @@ class TestEdgeCases:
         assert s.final_text() == "line1\nline2"
 
     def test_approval_key_path_command(self):
-        assert approval_command_key("/usr/bin/ls -la") == "ls"
+        assert approval_command_key("/usr/bin/ls -la") == "ls -la"
         assert approval_command_key("./ls -la") is None
         assert approval_command_key("./myscript.sh arg") is None
 

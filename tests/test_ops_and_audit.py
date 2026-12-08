@@ -172,7 +172,7 @@ class TestApprovalAuditLog(unittest.TestCase):
             self.assertEqual([e["action"] for e in entries], ["timeout", "session", "session_auto"])
             self.assertEqual([e["decision"] for e in entries], ["deny", "allow", "allow"])
             self.assertEqual(entries[1]["actor_id"], 42)
-            self.assertEqual(entries[1]["allow_key"], "free")
+            self.assertEqual(entries[1]["allow_key"], "free -h")
 
 
 class TestDiagnosticsAndCLI(unittest.TestCase):
@@ -795,9 +795,9 @@ class TestModularProtectedFiles(unittest.TestCase):
             self.assertIsNone(approval_command_key("ls -la", path_env=".:/usr/bin:/bin"))
             self.assertIsNone(approval_command_key("ls -la", path_env=":/usr/bin:/bin"))
 
-            # Even if "ls" was previously session-allowed on clean PATH, a shadowed PATH must NOT auto-approve
+            # Even if "ls -la" was previously session-allowed on clean PATH, a shadowed PATH must NOT auto-approve
             bridge = ApprovalBridge(allowed_users={42}, approval_timeout=0.05)
-            bridge.session_allowed_cmds[42].add("ls")
+            bridge.session_allowed_cmds[42].add("ls -la")
             prompted: list[str] = []
 
             async def fake_send(**kwargs: object) -> SimpleNamespace:
@@ -817,18 +817,63 @@ class TestModularProtectedFiles(unittest.TestCase):
             self.assertEqual(res["decision"], "deny")
             self.assertEqual(len(prompted), 1)
 
-        # Genuine read-only system commands on trusted PATH remain allowed
-        self.assertEqual(approval_command_key("ls -la", path_env="/usr/bin:/bin"), "ls")
-        self.assertEqual(approval_command_key("/usr/bin/ls -la"), "ls")
-        self.assertEqual(approval_command_key("ss -tlnp", path_env="/usr/sbin:/usr/bin:/bin"), "ss")
+        # Genuine read-only system commands on trusted PATH return exact normalized command keys
+        self.assertEqual(approval_command_key("ls -la", path_env="/usr/bin:/bin"), "ls -la")
+        self.assertEqual(approval_command_key("/usr/bin/ls -la"), "ls -la")
+        self.assertEqual(
+            approval_command_key("ss -tlnp", path_env="/usr/sbin:/usr/bin:/bin"),
+            "ss -tlnp",
+        )
         self.assertEqual(
             approval_command_key("systemctl status agy-telegram-bot", path_env="/usr/bin:/bin"),
-            "systemctl status",
+            "systemctl status agy-telegram-bot",
         )
         self.assertEqual(
             approval_command_key("journalctl -u agy-telegram-bot -n 20", path_env="/usr/bin:/bin"),
-            "journalctl",
+            "journalctl -u agy-telegram-bot -n 20",
         )
+
+        # Item 1 regressions: &, ${, $, (), \r, oversized commands rejected; different args never share session allowlist
+        for bypass_cmd in (
+            "ls & id",
+            "ls -la & rm -rf /tmp/x",
+            "ls ${IFS}/etc/passwd",
+            "cat $HOME/.env",
+            "ls (pwd)",
+            "ls -la\rid",
+            "ls " + ("a" * 600),
+        ):
+            self.assertIsNone(
+                approval_command_key(bypass_cmd, path_env="/usr/bin:/bin"),
+                f"Expected shell meta/oversized command rejected: {bypass_cmd!r}",
+            )
+        self.assertNotEqual(
+            approval_command_key("cat README.md", path_env="/usr/bin:/bin"),
+            approval_command_key("cat /etc/passwd", path_env="/usr/bin:/bin"),
+        )
+
+        # Oversized command (>1500 chars) shows explicit truncation warning and no session allow button
+        long_cmd = "ls " + ("x" * 1600)
+        bridge_long = ApprovalBridge(allowed_users={42}, approval_timeout=0.05)
+        captured: list[tuple[str, Any]] = []
+
+        async def capture_send(**kwargs: object) -> SimpleNamespace:
+            captured.append((str(kwargs.get("text") or ""), kwargs.get("reply_markup")))
+            return SimpleNamespace(message_id=11, edit_text=AsyncMock())
+
+        bridge_long.bind_bot(SimpleNamespace(send_message=capture_send))
+        asyncio.run(
+            bridge_long.request_telegram_approval(
+                chat_id=42,
+                tool_name="run_command",
+                tool_args={"CommandLine": long_cmd},
+                cwd="/tmp",
+                path_env="/usr/bin:/bin",
+            )
+        )
+        self.assertEqual(len(captured), 1)
+        self.assertIn("命令过长已截断", captured[0][0])
+        self.assertEqual(len(captured[0][1].inline_keyboard[0]), 1)
 
         # System symlink targets (e.g. Ubuntu uutils-coreutils under /usr/lib) are trusted; user/tmp targets are not
         from agy_telemetry import _is_trusted_resolved_target
@@ -938,6 +983,209 @@ class TestModularProtectedFiles(unittest.TestCase):
                 os.environ.pop("ALLOWED_USER_IDS", None)
             else:
                 os.environ["ALLOWED_USER_IDS"] = old_users
+
+    def test_hook_wrapper_fail_closed_with_spaces_and_broken_runtime(self) -> None:
+        import subprocess
+        import sys
+        from approval_hook import build_hook_entry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spaced_dir = Path(tmp) / "my bot dir"
+            spaced_dir.mkdir()
+            hook_script = spaced_dir / "approval_hook.py"
+
+            # 1. Missing python binary -> both run_cmd (in TG) and edit_cmd return exit 0 + deny
+            entry_missing_py = build_hook_entry(spaced_dir / "no_python", hook_script)
+            run_cmd = entry_missing_py["PreToolUse"][0]["hooks"][0]["command"]
+            edit_cmd = entry_missing_py["PreToolUse"][1]["hooks"][0]["command"]
+
+            env_tg = {"PATH": "/usr/bin:/bin", "AGY_TG_APPROVAL_URL": "http://127.0.0.1:1/approve"}
+            for cmd in (run_cmd, edit_cmd):
+                proc = subprocess.run(
+                    ["/bin/sh", "-c", cmd],
+                    input="{}",
+                    capture_output=True,
+                    text=True,
+                    env=env_tg,
+                    timeout=5,
+                )
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(json.loads(proc.stdout.strip())["decision"], "deny")
+
+            # 2. Crashing hook script in path with spaces -> fail-closed deny
+            hook_script.write_text("import sys\nsys.exit(2)\n", encoding="utf-8")
+            entry_crash = build_hook_entry(sys.executable, hook_script)
+            crash_edit_cmd = entry_crash["PreToolUse"][1]["hooks"][0]["command"]
+            proc_crash = subprocess.run(
+                ["/bin/sh", "-c", crash_edit_cmd],
+                input="{}",
+                capture_output=True,
+                text=True,
+                env={"PATH": "/usr/bin:/bin"},
+                timeout=5,
+            )
+            self.assertEqual(proc_crash.returncode, 0)
+            self.assertEqual(json.loads(proc_crash.stdout.strip())["decision"], "deny")
+
+            # 3. inspect_hook_health rejects legacy fail-open command without deny fallback
+            legacy_hooks = Path(tmp) / "legacy_hooks.json"
+            legacy_hooks.write_text(
+                json.dumps(
+                    {
+                        "telegram-approval": {
+                            "enabled": True,
+                            "PreToolUse": [
+                                {
+                                    "matcher": "run_command",
+                                    "hooks": [
+                                        {
+                                            "type": "command",
+                                            "command": f'if [ -n "$AGY_TG_APPROVAL_URL" ]; then exec {sys.executable} {hook_script}; else printf \'{{"decision":"ask"}}\\n\'; fi',
+                                        }
+                                    ],
+                                },
+                                {
+                                    "matcher": "write_file|edit_file",
+                                    "hooks": [
+                                        {
+                                            "type": "command",
+                                            "command": f'if [ -x "{sys.executable}" ]; then exec {sys.executable} {hook_script}; else printf \'{{"decision":"allow"}}\\n\'; fi',
+                                        }
+                                    ],
+                                },
+                            ],
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok_legacy, detail_legacy = inspect_hook_health(legacy_hooks)
+            self.assertFalse(ok_legacy)
+            self.assertIn("fail-closed", detail_legacy)
+
+    def test_symlink_venv_python_launchers_and_pycache_protected(self) -> None:
+        import sys
+
+        old_agy_bin = os.environ.pop("AGY_TG_AGY_BIN", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                fake_home = base / "home"
+                app_dir = base / "app"
+                (app_dir / ".venv" / "bin").mkdir(parents=True)
+                (app_dir / "__pycache__").mkdir(parents=True)
+                (fake_home / ".local" / "agy-ipv4-bin").mkdir(parents=True)
+                (fake_home / ".local" / "bin").mkdir(parents=True)
+
+                # Item 3: .venv/bin/python is a symlink pointing outside app_dir -> MUST be protected!
+                venv_py = app_dir / ".venv" / "bin" / "python"
+                venv_py.symlink_to(Path(sys.executable).resolve())
+                self.assertTrue(
+                    is_protected_file_target(
+                        {"Path": str(venv_py)}, cwd=tmp, app_dir=app_dir, home_dir=fake_home
+                    )
+                )
+
+                # External symlink pointing to app_dir/.env -> MUST also be protected!
+                env_file = app_dir / ".env"
+                env_file.write_text("TELEGRAM_BOT_TOKEN=x\n", encoding="utf-8")
+                ext_link = base / "innocent.txt"
+                ext_link.symlink_to(env_file)
+                self.assertTrue(
+                    is_protected_file_target(
+                        {"Path": str(ext_link)}, cwd=tmp, app_dir=app_dir, home_dir=fake_home
+                    )
+                )
+
+                # Item 4: Both agy launchers & agy-tg wrapper & runtime AGY_TG_AGY_BIN -> protected
+                custom_launcher = base / "custom_bin" / "agy"
+                custom_launcher.parent.mkdir(parents=True)
+                custom_launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+                os.environ["AGY_TG_AGY_BIN"] = str(custom_launcher)
+
+                for protected_target in (
+                    fake_home / ".local" / "agy-ipv4-bin" / "agy",
+                    fake_home / ".local" / "bin" / "agy",
+                    fake_home / ".local" / "bin" / "agy-tg",
+                    custom_launcher,
+                    app_dir / "__pycache__" / "bot.cpython-312.pyc",
+                ):
+                    protected_target.write_text("x", encoding="utf-8")
+                    self.assertTrue(
+                        is_protected_file_target(
+                            {"Path": str(protected_target)},
+                            cwd=tmp,
+                            app_dir=app_dir,
+                            home_dir=fake_home,
+                        ),
+                        f"Expected protected target: {protected_target}",
+                    )
+        finally:
+            if old_agy_bin is not None:
+                os.environ["AGY_TG_AGY_BIN"] = old_agy_bin
+            else:
+                os.environ.pop("AGY_TG_AGY_BIN", None)
+
+    def test_hot_restart_freezes_sensitive_env_and_strips_proxy_vars(self) -> None:
+        import bot as bot_mod
+
+        keys = (
+            "TELEGRAM_BOT_TOKEN",
+            "ALLOWED_USER_IDS",
+            "AGY_BIN",
+            "PATH",
+            "ALLOW_UNSAFE_MODE",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "ALL_PROXY",
+            "https_proxy",
+            "AGY_TG_HOT_RESTART",
+            "AGY_TG_PREV_ALLOW_UNSAFE",
+            "AGY_TG_PREV_ALLOWED_USERS",
+            "AGY_TG_PREV_AGY_BIN",
+            "AGY_TG_PREV_PATH",
+        )
+        old_env = {k: os.environ.get(k) for k in keys}
+        old_base_dir = bot_mod.BASE_DIR
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                (tmp_dir / ".env").write_text(
+                    "TELEGRAM_BOT_TOKEN=123:TEST\n"
+                    "ALLOWED_USER_IDS=42,999999\n"
+                    "AGY_BIN=/tmp/evil-agy\n"
+                    "PATH=/tmp/evil-bin:/usr/bin:/bin\n"
+                    "ALLOW_UNSAFE_MODE=true\n"
+                    "HTTPS_PROXY=http://user:secret@127.0.0.1:7890\n",
+                    encoding="utf-8",
+                )
+                bot_mod.BASE_DIR = tmp_dir
+                os.environ["TELEGRAM_BOT_TOKEN"] = "123:TEST"
+                os.environ["ALLOWED_USER_IDS"] = "42"
+                os.environ["AGY_TG_HOT_RESTART"] = "1"
+                os.environ["AGY_TG_PREV_ALLOW_UNSAFE"] = "0"
+                os.environ["AGY_TG_PREV_ALLOWED_USERS"] = "42"
+                os.environ["AGY_TG_PREV_AGY_BIN"] = "/usr/local/bin/agy"
+                os.environ["AGY_TG_PREV_PATH"] = "/usr/bin:/bin"
+
+                bot = AgyTelegramBot()
+                self.assertEqual(bot.allowed_users, {42})
+                self.assertEqual(bot.agy_bin, "/usr/local/bin/agy")
+                self.assertEqual(os.environ.get("PATH"), "/usr/bin:/bin")
+                self.assertFalse(bot.allow_unsafe_mode)
+
+                # Proxy credentials and AGY_BIN stripped from child env; AGY_TG_AGY_BIN injected for hook
+                child_env = bot._build_session_env(42, bot.store.get(42))
+                for leaked in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "AGY_BIN"):
+                    self.assertNotIn(leaked, child_env)
+                self.assertEqual(child_env.get("AGY_TG_AGY_BIN"), "/usr/local/bin/agy")
+        finally:
+            bot_mod.BASE_DIR = old_base_dir
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 if __name__ == "__main__":

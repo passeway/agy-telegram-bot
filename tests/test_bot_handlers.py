@@ -143,14 +143,14 @@ class TestBotHandlers(unittest.TestCase):
                 self.assertEqual(res1["decision"], "allow")
                 query.answer.assert_awaited()
 
-                # 3. Second call for same command key auto-approves without prompting again
+                # 3. Second call for exact same normalized command auto-approves without prompting again
                 res2 = await asyncio.to_thread(
                     _post_approval,
                     url,
                     bridge.token,
                     42,
                     "run_command",
-                    {"CommandLine": "free -m"},
+                    {"CommandLine": "free -h"},
                     "/root",
                     "conv-1",
                 )

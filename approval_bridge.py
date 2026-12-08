@@ -419,6 +419,10 @@ class ApprovalBridge:
         if meta_lines:
             lines.append("\n<blockquote>" + "\n".join(meta_lines) + "</blockquote>")
         lines.append(f"\n<pre><code>{_h(display_cmd[:1500])}</code></pre>")
+        if len(display_cmd) > 1500:
+            lines.append(
+                f"\n⚠️ <b>命令过长已截断</b><i>（仅展示前 1500 / {len(display_cmd)} 字符，请谨慎授权）</i>"
+            )
         lines.append(f"\n<i>{int(self.approval_timeout)} 秒内未操作将自动拒绝</i>")
 
         row1 = [

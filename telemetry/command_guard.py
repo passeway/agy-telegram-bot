@@ -7,7 +7,8 @@ import re
 import shlex
 from pathlib import Path
 
-SHELL_META_RE = re.compile(r"(?:&&|\|\||[;|><`\n]|\$\()")
+SHELL_META_RE = re.compile(r"(?:[;&|><`()\r\n]|\$)")
+MAX_SESSION_ALLOW_CMD_LEN = 512
 
 TRUSTED_SYSTEM_BIN_DIRS = frozenset(
     {
@@ -189,9 +190,14 @@ def approval_command_key(
     *,
     path_env: str | None = None,
 ) -> str | None:
-    """Return a session-allowlist key ONLY for strictly read-only system commands; None forces per-call approval."""
+    """Return an exact normalized session-allowlist key ONLY for short, strictly read-only system commands."""
     text = (command or "").strip()
-    if not text or bypass_sandbox or SHELL_META_RE.search(text):
+    if (
+        not text
+        or len(text) > MAX_SESSION_ALLOW_CMD_LEN
+        or bypass_sandbox
+        or SHELL_META_RE.search(text)
+    ):
         return None
     try:
         tokens = shlex.split(text)
@@ -209,14 +215,15 @@ def approval_command_key(
     args = tokens[1:]
     if _has_unsafe_read_only_args(exe_low, args):
         return None
+    normalized = shlex.join([exe_low, *args])
     if exe_low == "journalctl":
-        return "journalctl"
+        return normalized
     if exe_low in SAFE_SESSION_SUBCOMMANDS:
         if len(tokens) >= 2 and not tokens[1].startswith("-"):
             sub = tokens[1].lower()
             if sub in SAFE_SESSION_SUBCOMMANDS[exe_low]:
-                return f"{exe_low} {sub}"
+                return normalized
         return None
     if exe_low in SAFE_SESSION_BINARIES:
-        return exe_low
+        return normalized
     return None

@@ -356,10 +356,13 @@ class TestBotHelpers(unittest.TestCase):
         self.assertIn("https://antigravity.google/g1-upgrade", rendered_with_credits)
 
     def test_approval_command_key(self) -> None:
-        self.assertEqual(approval_command_key("free -h"), "free")
-        self.assertEqual(approval_command_key("/usr/bin/df -h"), "df")
+        self.assertEqual(approval_command_key("free -h"), "free -h")
+        self.assertEqual(approval_command_key("/usr/bin/df -h"), "df -h")
         self.assertIsNone(approval_command_key("git status -s"))
-        self.assertEqual(approval_command_key("systemctl status agy-telegram-bot"), "systemctl status")
+        self.assertEqual(
+            approval_command_key("systemctl status agy-telegram-bot"),
+            "systemctl status agy-telegram-bot",
+        )
         self.assertIsNone(approval_command_key("free -h && rm -rf /tmp/x"))
         self.assertIsNone(approval_command_key("df -h | grep /"))
         self.assertIsNone(approval_command_key("bash -c 'free -h'"))
@@ -772,10 +775,11 @@ class TestBotHelpers(unittest.TestCase):
         run_cmd = pre_rules[0]["hooks"][0]["command"]
         edit_cmd = pre_rules[1]["hooks"][0]["command"]
         self.assertIn("AGY_TG_APPROVAL_URL", run_cmd)
-        self.assertIn("AGY_TG_APPROVAL_URL", edit_cmd)
+        self.assertIn('"decision":"deny"', run_cmd)
+        self.assertIn('"decision":"deny"', edit_cmd)
 
-        # Outside bot (no AGY_TG_APPROVAL_URL), run_command returns "ask" while
-        # write_file|edit_file fallback returns "allow" without failing open.
+        # Outside bot (no AGY_TG_APPROVAL_URL): run_command returns "ask", while
+        # write_file|edit_file with missing placeholder python MUST fail-closed with "deny".
         clean_env = {
             k: v
             for k, v in os.environ.items()
@@ -801,7 +805,20 @@ class TestBotHelpers(unittest.TestCase):
             timeout=5,
         )
         self.assertEqual(proc_edit.returncode, 0)
-        self.assertEqual(json.loads(proc_edit.stdout.strip()), {"decision": "allow"})
+        self.assertEqual(json.loads(proc_edit.stdout.strip())["decision"], "deny")
+
+        # Inside bot (AGY_TG_APPROVAL_URL set) with missing placeholder python: run_command MUST also fail-closed
+        tg_env = dict(clean_env, AGY_TG_APPROVAL_URL="http://127.0.0.1:1/approve")
+        proc_run_tg = subprocess.run(
+            ["/bin/sh", "-c", run_cmd],
+            input="{}",
+            capture_output=True,
+            text=True,
+            env=tg_env,
+            timeout=5,
+        )
+        self.assertEqual(proc_run_tg.returncode, 0)
+        self.assertEqual(json.loads(proc_run_tg.stdout.strip())["decision"], "deny")
 
         # Mode gate: only accept-edits / auto without skip_permissions enable approval.
         self.assertTrue(

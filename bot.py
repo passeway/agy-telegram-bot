@@ -152,24 +152,55 @@ class AgyTelegramBot(
     def __init__(self) -> None:
         hot_restart = os.environ.pop("AGY_TG_HOT_RESTART", "") == "1"
         prev_allow_unsafe = os.environ.pop("AGY_TG_PREV_ALLOW_UNSAFE", None)
+        prev_allowed_users = os.environ.pop("AGY_TG_PREV_ALLOWED_USERS", None)
+        prev_agy_bin = os.environ.pop("AGY_TG_PREV_AGY_BIN", None)
+        prev_path = os.environ.pop("AGY_TG_PREV_PATH", None)
         load_dotenv(BASE_DIR / ".env", override=hot_restart)
+
+        if hot_restart and prev_path is not None:
+            if os.environ.get("PATH", "") != prev_path:
+                logger.warning(
+                    "Blocked PATH modification across hot /restart; requires SSH systemctl restart."
+                )
+            os.environ["PATH"] = prev_path
+        self._startup_path: str = os.environ.get("PATH", "")
 
         self.token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         if not self.token:
             raise RuntimeError("Missing required environment variable: TELEGRAM_BOT_TOKEN")
 
         raw_allowed = os.environ.get("ALLOWED_USER_IDS", "").strip()
-        self.allowed_users: set[int] = set()
+        parsed_allowed: set[int] = set()
         for part in raw_allowed.split(","):
             part = part.strip()
             if part:
-                self.allowed_users.add(int(part))
+                parsed_allowed.add(int(part))
+        if hot_restart and prev_allowed_users is not None:
+            frozen_allowed = {
+                int(part.strip())
+                for part in prev_allowed_users.split(",")
+                if part.strip()
+            }
+            if frozen_allowed:
+                if parsed_allowed != frozen_allowed:
+                    logger.warning(
+                        "Blocked ALLOWED_USER_IDS change across hot /restart; requires SSH systemctl restart."
+                    )
+                parsed_allowed = frozen_allowed
+        self.allowed_users: set[int] = parsed_allowed
         if not self.allowed_users:
             raise RuntimeError(
                 "ALLOWED_USER_IDS must be set with at least one numeric Telegram user ID."
             )
 
-        self.agy_bin = resolve_agy_bin()
+        resolved_bin = resolve_agy_bin()
+        if hot_restart and prev_agy_bin:
+            if resolved_bin != prev_agy_bin:
+                logger.warning(
+                    "Blocked AGY_BIN change across hot /restart; requires SSH systemctl restart."
+                )
+            resolved_bin = prev_agy_bin
+        self.agy_bin = resolved_bin
         self.effort = os.environ.get("AGY_EFFORT", "").strip()
         self.print_timeout = os.environ.get("AGY_TIMEOUT", "0").strip()
         self.proxy_url = (
@@ -858,6 +889,11 @@ class AgyTelegramBot(
             os.environ["AGY_TG_PREV_ALLOW_UNSAFE"] = (
                 "1" if self.allow_unsafe_mode else "0"
             )
+            os.environ["AGY_TG_PREV_ALLOWED_USERS"] = ",".join(
+                str(uid) for uid in sorted(self.allowed_users)
+            )
+            os.environ["AGY_TG_PREV_AGY_BIN"] = self.agy_bin
+            os.environ["AGY_TG_PREV_PATH"] = self._startup_path
             sys.stdout.flush()
             sys.stderr.flush()
             os.execv(

@@ -357,6 +357,7 @@ class CommandHandlersMixin:
                 parse_mode=ParseMode.HTML,
             )
             return
+        self.approval_bridge.clear_session_allowlist(chat_id)
         cfg.workdir = str(target)
         self.store.save()
         await self._restart_session_bg(chat_id)
