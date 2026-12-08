@@ -400,12 +400,16 @@ class StreamState:
                 return f"{body}\n\n{err_line}"
             return err_line
 
+        if self.checkpoint_failed:
+            fail_line = "⚠️ 上下文压缩未完成（检查点步骤失败）。"
+            if body:
+                return f"{body}\n\n{fail_line}"
+            return fail_line
+
         if body:
             return body
         if self.error_message:
             return f"❌ 错误: {self.error_message}"
-        if self.checkpoint_failed:
-            return "⚠️ 上下文压缩未完成（检查点步骤失败）。"
         if self.checkpoint_succeeded or (
             self.saw_checkpoint and not self.done and not self.checkpoint_active
         ):

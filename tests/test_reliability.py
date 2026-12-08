@@ -613,6 +613,39 @@ class TestReliabilityHardening(unittest.TestCase):
                 await bot._run_single_prompt(42, update, context, "/compact")
             self.assertIn("压缩结果未能确认", sent[-1])
 
+            # 1e. checkpoint ERROR followed by NON-EMPTY SUCCESS result still surfaces failure
+            err_ckpt_with_text = StreamState(conversation_id="conv-compact-1")
+            err_ckpt_with_text.feed_line(
+                '{"event":"step_update","step_update":{"step_type":"checkpoint","state":"ERROR"}}'
+            )
+            err_ckpt_with_text.feed_line(
+                '{"event":"result","result":{"status":"SUCCESS","response":"继续保持当前会话"}}'
+            )
+            out_with_text = err_ckpt_with_text.final_text()
+            self.assertIn("继续保持当前会话", out_with_text)
+            self.assertIn("上下文压缩未完成", out_with_text)
+            bot._run_turn = AsyncMock(return_value=(err_ckpt_with_text, False))  # type: ignore[method-assign]
+            with patch.object(bot_mod, "read_context_stats", return_value=None):
+                await bot._run_single_prompt(42, update, context, "/compact")
+            self.assertIn("继续保持当前会话", sent[-1])
+            self.assertIn("上下文压缩未完成", sent[-1])
+
+            # 1f. Stale old transcript CHECKPOINT (count unchanged before/after) must NOT confirm this /compact
+            stale_old = ContextStats(
+                conversation_id="conv-compact-1",
+                last_input_tokens=4000,
+                pre_compact_context_tokens=60000,
+                checkpoints=1,
+                compacted_after_last_call=True,
+            )
+            bot._run_turn = AsyncMock(return_value=(empty_state, False))  # type: ignore[method-assign]
+            with patch.object(
+                bot_mod, "read_context_stats", side_effect=[stale_old, stale_old]
+            ):
+                await bot._run_single_prompt(42, update, context, "/compact")
+            self.assertIn("压缩结果未能确认", sent[-1])
+            self.assertNotIn("已压缩", sent[-1])
+
             # 2. checkpoint RUNNING -> DONE -> confirmed success
             ckpt_state = StreamState(conversation_id="conv-compact-1")
             ckpt_state.feed_line(
@@ -629,18 +662,92 @@ class TestReliabilityHardening(unittest.TestCase):
                 await bot._run_single_prompt(42, update, context, "/compact")
             self.assertIn("会话上下文已压缩", sent[-1])
 
-            # 3. compacted_after_last_call with token stats -> confirmed success with token summary
+            # 3. Brand-new transcript checkpoint (checkpoints 0 -> 1) -> confirmed success with token summary
+            stats_before = ContextStats(
+                conversation_id="conv-compact-1",
+                last_input_tokens=60000,
+                checkpoints=0,
+                compacted_after_last_call=False,
+            )
             stats_ok = ContextStats(
                 conversation_id="conv-compact-1",
                 last_input_tokens=4000,
                 pre_compact_context_tokens=60000,
+                checkpoints=1,
                 compacted_after_last_call=True,
             )
             bot._run_turn = AsyncMock(return_value=(empty_state, False))  # type: ignore[method-assign]
-            with patch.object(bot_mod, "read_context_stats", return_value=stats_ok):
+            with patch.object(
+                bot_mod, "read_context_stats", side_effect=[stats_before, stats_ok]
+            ):
                 await bot._run_single_prompt(42, update, context, "/compact")
             self.assertIn("会话上下文已压缩", sent[-1])
             self.assertIn("60.0K", sent[-1])
+
+            # 4. Transcript reader ignores non-success CHECKPOINT statuses (ERROR/CANCELLED/RUNNING)
+            from agy_telemetry import read_context_stats
+
+            with tempfile.TemporaryDirectory() as brain_tmp:
+                brain_dir = Path(brain_tmp)
+                cid = "conv-transcript-ckpt"
+                log_dir = brain_dir / cid / ".system_generated" / "logs"
+                log_dir.mkdir(parents=True)
+                transcript = log_dir / "transcript.jsonl"
+                transcript.write_text(
+                    "\n".join(
+                        [
+                            json.dumps(
+                                {
+                                    "type": "PLANNER_RESPONSE",
+                                    "status": "DONE",
+                                    "input_tokens": 50000,
+                                    "output_tokens": 200,
+                                }
+                            ),
+                            json.dumps(
+                                {
+                                    "type": "CHECKPOINT",
+                                    "status": "ERROR",
+                                    "error": "checkpoint write failed",
+                                    "output_tokens": 100,
+                                }
+                            ),
+                            json.dumps(
+                                {
+                                    "type": "CHECKPOINT",
+                                    "status": "RUNNING",
+                                    "output_tokens": 100,
+                                }
+                            ),
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                s_fail = read_context_stats(cid, brain_dir=brain_dir)
+                assert s_fail is not None
+                self.assertEqual(s_fail.checkpoints, 0)
+                self.assertFalse(s_fail.compacted_after_last_call)
+                self.assertEqual(s_fail.last_input_tokens, 50000)
+                self.assertIn("checkpoint write failed", s_fail.last_turn_error)
+
+                with transcript.open("a", encoding="utf-8") as fh:
+                    fh.write(
+                        json.dumps(
+                            {
+                                "type": "CHECKPOINT",
+                                "status": "DONE",
+                                "output_tokens": 3500,
+                            }
+                        )
+                        + "\n"
+                    )
+                s_done = read_context_stats(cid, brain_dir=brain_dir)
+                assert s_done is not None
+                self.assertEqual(s_done.checkpoints, 1)
+                self.assertTrue(s_done.compacted_after_last_call)
+                self.assertEqual(s_done.last_input_tokens, 3500)
+                self.assertEqual(s_done.pre_compact_context_tokens, 50000)
 
         asyncio.run(_run())
 

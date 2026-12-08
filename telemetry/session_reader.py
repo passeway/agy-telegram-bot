@@ -169,6 +169,8 @@ def read_context_stats(
                 has_tokens = any(isinstance(v, (int, float)) for v in (inp, cache, out))
 
                 if step_type == "CHECKPOINT":
+                    if step_status and step_status not in ("DONE", "COMPLETED", "SUCCESS"):
+                        continue
                     inp_i = int(inp) if isinstance(inp, (int, float)) else 0
                     cache_i = int(cache) if isinstance(cache, (int, float)) else 0
                     out_i = int(out) if isinstance(out, (int, float)) else 0

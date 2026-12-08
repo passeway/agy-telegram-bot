@@ -591,7 +591,14 @@ class AgyTelegramBot(
                     return True
                 return False
 
+            pre_compact_checkpoints: int = 0
             if is_compact:
+                if cfg.conversation_id:
+                    pre_stats = await asyncio.to_thread(
+                        read_context_stats, cfg.conversation_id
+                    )
+                    if pre_stats is not None:
+                        pre_compact_checkpoints = pre_stats.checkpoints
                 try:
                     status_msg_box[0] = await self.safe_reply_md(
                         update, "📦 正在压缩会话上下文，保留核心记忆..."
@@ -707,9 +714,14 @@ class AgyTelegramBot(
                         ctx_stats = await asyncio.to_thread(
                             read_context_stats, cfg.conversation_id
                         )
-                    if (
+                    new_transcript_checkpoint = bool(
                         ctx_stats
                         and ctx_stats.compacted_after_last_call
+                        and ctx_stats.checkpoints > pre_compact_checkpoints
+                    )
+                    if (
+                        new_transcript_checkpoint
+                        and ctx_stats is not None
                         and ctx_stats.pre_compact_context_tokens > 0
                     ):
                         final_text = (
@@ -717,9 +729,7 @@ class AgyTelegramBot(
                             f"> 上下文已从 `{format_tokens(ctx_stats.pre_compact_context_tokens)}` "
                             f"压缩至摘要 `~{format_tokens(ctx_stats.context_tokens)}`，核心工作记忆已保留。"
                         )
-                    elif state.checkpoint_succeeded or (
-                        ctx_stats and ctx_stats.compacted_after_last_call
-                    ):
+                    elif state.checkpoint_succeeded or new_transcript_checkpoint:
                         final_text = (
                             "✅ **会话上下文已压缩**\n\n"
                             "> 历史对话已归纳为检查点摘要，核心工作记忆已保留。"
