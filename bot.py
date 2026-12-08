@@ -85,6 +85,7 @@ from session_runtime import (
     BotStateStore,
     PendingApproval,
     PersistentSession,
+    StreamLineTooLongError,
     _readline_safe,
     is_valid_conversation_id,
     is_valid_model_spec,
@@ -155,6 +156,7 @@ class AgyTelegramBot(
         prev_allowed_users = os.environ.pop("AGY_TG_PREV_ALLOWED_USERS", None)
         prev_agy_bin = os.environ.pop("AGY_TG_PREV_AGY_BIN", None)
         prev_path = os.environ.pop("AGY_TG_PREV_PATH", None)
+        prev_require_hook = os.environ.pop("AGY_TG_PREV_REQUIRE_HOOK", None)
         load_dotenv(BASE_DIR / ".env", override=hot_restart)
 
         if hot_restart and prev_path is not None:
@@ -223,6 +225,23 @@ class AgyTelegramBot(
         except ValueError:
             idle_mins = 60
         self.session_idle_timeout: float = idle_mins * 60.0
+        try:
+            turn_idle_mins = max(
+                0.0,
+                float(os.environ.get("TURN_IDLE_TIMEOUT_MINUTES", "0").strip() or "0"),
+            )
+        except ValueError:
+            turn_idle_mins = 0.0
+        self.turn_idle_timeout: float = turn_idle_mins * 60.0
+        raw_require_hook = parse_bool(
+            os.environ.get("REQUIRE_APPROVAL_HOOK"), default=False
+        )
+        if hot_restart and prev_require_hook == "1" and not raw_require_hook:
+            logger.warning(
+                "Blocked REQUIRE_APPROVAL_HOOK downgrade across hot /restart; requires SSH systemctl restart."
+            )
+            raw_require_hook = True
+        self.require_approval_hook: bool = raw_require_hook
         UPLOAD_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         with suppress(OSError):
             os.chmod(UPLOAD_DIR, 0o700)
@@ -344,11 +363,54 @@ class AgyTelegramBot(
 
         await session.send_turn(prompt)
         assert session.proc.stdout is not None
+        last_activity_ts = time.monotonic()
+
+        async def _next_stream_line() -> bytes:
+            nonlocal last_activity_ts
+            if self.turn_idle_timeout <= 0:
+                return await _readline_safe(
+                    session.proc.stdout, raise_on_overflow=True
+                )
+            read_task = asyncio.create_task(
+                _readline_safe(session.proc.stdout, raise_on_overflow=True)
+            )
+            try:
+                while True:
+                    if self.approval_bridge.has_pending_for_chat(chat_id):
+                        last_activity_ts = time.monotonic()
+                    elapsed = time.monotonic() - last_activity_ts
+                    remaining = self.turn_idle_timeout - elapsed
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError(
+                            f"No output from agy session for {self.turn_idle_timeout:.0f}s"
+                        )
+                    step = min(remaining, 30.0)
+                    done, _ = await asyncio.wait({read_task}, timeout=step)
+                    if read_task in done:
+                        return read_task.result()
+            finally:
+                if not read_task.done():
+                    read_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await read_task
 
         while True:
-            raw_line = await _readline_safe(session.proc.stdout)
+            try:
+                raw_line = await _next_stream_line()
+            except StreamLineTooLongError as exc:
+                last_activity_ts = time.monotonic()
+                oversized = getattr(state, "_oversized_events", 0) + 1
+                setattr(state, "_oversized_events", oversized)
+                logger.warning(
+                    "Skipped oversized stream event (%d bytes > %d limit) for chat=%s",
+                    exc.bytes_read,
+                    exc.limit_bytes,
+                    chat_id,
+                )
+                continue
             if not raw_line:
                 return state, True
+            last_activity_ts = time.monotonic()
             line = raw_line.decode("utf-8", errors="replace")
             changed = state.feed_line(line)
 
@@ -490,6 +552,7 @@ class AgyTelegramBot(
                 and chat_id not in self.cancelled_chats
                 and not self._shutting_down
                 and not state.has_turn_activity
+                and not getattr(state, "_oversized_events", 0)
             ):
                 logger.warning(
                     "Idle warm agy session for chat=%s exited before turn activity; restarting once.",
@@ -582,6 +645,17 @@ class AgyTelegramBot(
                         "> 历史对话已归纳为检查点摘要，核心工作记忆已保留。"
                     )
 
+            oversized_cnt = int(getattr(state, "_oversized_events", 0) or 0)
+            if oversized_cnt > 0:
+                overflow_note = (
+                    f"⚠️ **提示**：本轮有 {oversized_cnt} 条流输出事件超出单行大小上限（8 MiB）"
+                    "已被跳过，可能缺失部分明细。"
+                )
+                if final_text == "(无输出)":
+                    final_text = overflow_note
+                else:
+                    final_text = f"{final_text}\n\n{overflow_note}"
+
             if cfg.verbose and not hit_eof and not state.is_error:
                 if ctx_stats is None:
                     ctx_stats = await asyncio.to_thread(
@@ -594,6 +668,23 @@ class AgyTelegramBot(
             await self.send_final_reply(update, status_msg_box[0], final_text)
             return False
 
+        except asyncio.TimeoutError:
+            mins = self.turn_idle_timeout / 60.0
+            logger.warning(
+                "Turn idle timeout reached (%.1f min) for chat=%s; closing stalled session.",
+                mins,
+                chat_id,
+            )
+            await self._close_session(chat_id, force=True)
+            timeout_label = (
+                f"{int(mins)} 分钟" if mins >= 1.0 and mins.is_integer() else f"{self.turn_idle_timeout:.0f} 秒"
+            )
+            await self.send_final_reply(
+                update,
+                status_msg_box[0],
+                f"⏱️ **本轮任务已超时中止**\n\n> 连续 {timeout_label} 未收到 `agy` 输出，已自动终止卡死会话并释放队列；可直接重发任务或调整 `TURN_IDLE_TIMEOUT_MINUTES`。",
+            )
+            return False
         except FileNotFoundError:
             await self.send_final_reply(
                 update,
@@ -731,6 +822,19 @@ class AgyTelegramBot(
                     item.status.upper(),
                     item.name,
                     item.detail,
+                )
+
+        if self.require_approval_hook:
+            hook_check = next((c for c in checks if c.name == "hooks"), None)
+            if hook_check is None or hook_check.status != "ok":
+                detail = hook_check.detail if hook_check is not None else "未知钩子状态"
+                logger.error(
+                    "REQUIRE_APPROVAL_HOOK=true but approval hook check failed: %s",
+                    detail,
+                )
+                await self.approval_bridge.stop()
+                raise RuntimeError(
+                    f"REQUIRE_APPROVAL_HOOK=true: 审批钩子健康检查未通过（{detail}）"
                 )
 
         scopes = (
@@ -894,6 +998,9 @@ class AgyTelegramBot(
             )
             os.environ["AGY_TG_PREV_AGY_BIN"] = self.agy_bin
             os.environ["AGY_TG_PREV_PATH"] = self._startup_path
+            os.environ["AGY_TG_PREV_REQUIRE_HOOK"] = (
+                "1" if self.require_approval_hook else "0"
+            )
             sys.stdout.flush()
             sys.stderr.flush()
             os.execv(

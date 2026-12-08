@@ -2,6 +2,20 @@
 
 All notable changes to `agy-telegram-bot` are documented in this file.
 
+## [v1.3.2] - 2026-12-08
+
+### 安全加固
+- **精确会话放行键与完整 shell 元字符拦截**：`approval_command_key()` 拦截 `&`、`$`（含 `${`/`$(`/`$VAR`）、`()`、`\r`、`\n` 及超 512 字符命令，并将放行键升级为规范化精确命令（不再折叠为裸二进制名）；`/cd` 切换目录自动清空本会话放行列表；超 1500 字符命令在审批卡片明确提示截断。
+- **钩子包装彻底 fail-closed**：`approval_hook.py` 与 `hooks.json` 路径统一单引号包裹，删除 `edit_cmd` 解释器缺失即 `allow` 的兜底分支；解释器/脚本缺失或异常退出一律输出 `{"decision":"deny"}` 且退出码 `0`；`inspect_hook_health()` 对缺少 fail-closed 兜底的旧版钩子主动告警。
+- **双路径防软链绕过与启动器/`__pycache__` 保护**：`is_protected_file_target()` 同时校验词法路径与 `resolve()` 路径，彻底封死 `.venv/bin/python` 软链绕过；将 `~/.local/agy-ipv4-bin/agy`、`~/.local/bin/agy`、`~/.local/bin/agy-tg`、运行时 `AGY_TG_AGY_BIN` 及项目 `__pycache__` 纳入受控写保护。
+- **热重启安全基线冻结与代理凭据剥离**：`/restart` 冻结 `ALLOWED_USER_IDS`、`AGY_BIN`、`PATH`、`ALLOW_UNSAFE_MODE` 与 `REQUIRE_APPROVAL_HOOK`；`_build_child_env()` 剥离 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`（含小写）及 `AGY_BIN`。
+
+### 可靠性加固
+- **最终回复防静默丢失**：`safe_edit()` 返回成功状态，最终回复首段编辑支持限流重试，若仍失败自动改发新消息并清理旧过渡消息，避免 429 限流或网络错误导致最终回复丢失。
+- **超长输出行显式处理与恢复**：`_readline_safe()` 超过 8 MiB 时干净排空至换行/EOF 并抛出 `StreamLineTooLongError`，不再将残缺 JSON 喂给解析器，后续事件正常恢复并在最终回复末尾提示跳过条数。
+- **可选单轮静默超时与严格钩子门控**：新增 `TURN_IDLE_TIMEOUT_MINUTES`（默认 `0` 不限时，等待 Telegram 审批期间不计时）与 `REQUIRE_APPROVAL_HOOK`（默认 `false` 保持可选，开启后钩子异常阻断启动）。
+- 自动化单元测试扩充至 **108 项**。
+
 ## [v1.3.1] - 2026-12-07
 
 ### 安全与配置加固

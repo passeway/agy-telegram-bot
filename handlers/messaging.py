@@ -148,42 +148,63 @@ class MessagingMixin:
                     continue
                 raise
 
-    async def safe_edit(self, message: Any, text: str) -> None:
+    async def safe_edit(
+        self,
+        message: Any,
+        text: str,
+        *,
+        retry_on_rate_limit: bool = False,
+    ) -> bool:
         if not text:
-            return
+            return True
         rendered = markdown_to_telegram_html(text)
         if rendered and len(rendered) <= 4096:
-            try:
-                await message.edit_text(
-                    rendered,
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
-                )
-                return
-            except RetryAfter as exc:
-                logger.debug(
-                    "Rate-limited during HTML edit (%ss); skipping preview.",
-                    exc.retry_after,
-                )
-                return
-            except BadRequest as exc:
-                if "Message is not modified" in str(exc):
-                    return
-                logger.debug("HTML edit fallback to plain text: %s", exc)
-            except TelegramError as exc:
-                logger.debug("Telegram edit error: %s", exc)
-                return
+            for attempt in range(2 if retry_on_rate_limit else 1):
+                try:
+                    await message.edit_text(
+                        rendered,
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                    )
+                    return True
+                except RetryAfter as exc:
+                    if retry_on_rate_limit and attempt == 0:
+                        await asyncio.sleep(min(float(exc.retry_after) + 0.5, 12.0))
+                        continue
+                    logger.debug(
+                        "Rate-limited during HTML edit (%ss); %s.",
+                        exc.retry_after,
+                        "fallback needed" if retry_on_rate_limit else "skipping preview",
+                    )
+                    return False
+                except BadRequest as exc:
+                    if "Message is not modified" in str(exc):
+                        return True
+                    logger.debug("HTML edit fallback to plain text: %s", exc)
+                    break
+                except TelegramError as exc:
+                    logger.debug("Telegram edit error: %s", exc)
+                    return False
 
         trimmed = text[:4090]
-        try:
-            await message.edit_text(trimmed)
-        except RetryAfter:
-            return
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
+        for attempt in range(2 if retry_on_rate_limit else 1):
+            try:
+                await message.edit_text(trimmed)
+                return True
+            except RetryAfter as exc:
+                if retry_on_rate_limit and attempt == 0:
+                    await asyncio.sleep(min(float(exc.retry_after) + 0.5, 12.0))
+                    continue
+                return False
+            except BadRequest as exc:
+                if "Message is not modified" in str(exc):
+                    return True
                 logger.debug("Edit message ignored: %s", exc)
-        except TelegramError as exc:
-            logger.debug("Telegram edit error: %s", exc)
+                return False
+            except TelegramError as exc:
+                logger.debug("Telegram edit error: %s", exc)
+                return False
+        return False
 
     def _is_above_approval_card(self: Any, chat_id: int, status_msg: Any) -> bool:
         if status_msg is None:
@@ -221,7 +242,19 @@ class MessagingMixin:
             for chunk in chunks:
                 await self.safe_reply_md(update, chunk)
         else:
-            await self.safe_edit(status_msg, chunks[0])
+            edited = await self.safe_edit(
+                status_msg, chunks[0], retry_on_rate_limit=True
+            )
+            if not edited:
+                logger.warning(
+                    "Final reply edit failed for chat=%s; falling back to new message.",
+                    chat_id,
+                )
+                await self.safe_reply_md(update, chunks[0])
+                delete_fn = getattr(status_msg, "delete", None)
+                if callable(delete_fn):
+                    with suppress(Exception):
+                        await delete_fn()
             for extra in chunks[1:]:
                 await self.safe_reply_md(update, extra)
 

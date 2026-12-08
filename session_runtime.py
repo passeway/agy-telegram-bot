@@ -22,6 +22,7 @@ from agy_telemetry import ChatConfig
 logger = logging.getLogger("agy-telegram-bot")
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # Telegram Bot API download limit (20 MiB)
+MAX_STREAM_LINE_BYTES = 8 * 1024 * 1024  # Max single NDJSON event line retained in RAM (8 MiB)
 CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$")
 MODEL_SPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _UNSAFE_FILENAME_RE = re.compile(r"[\x00-\x1f\x7f/\\:*?\"<>|\r\n]+")
@@ -241,24 +242,71 @@ class BotStateStore:
         return self.chats[chat_id]
 
 
-async def _readline_safe(stream: asyncio.StreamReader) -> bytes:
-    """Read one line from StreamReader, safely draining oversized lines instead of raising ValueError."""
+class StreamLineTooLongError(ValueError):
+    """Raised when a single stream-json line exceeds MAX_STREAM_LINE_BYTES after draining to newline/EOF."""
+
+    def __init__(self, bytes_read: int, limit_bytes: int) -> None:
+        self.bytes_read = bytes_read
+        self.limit_bytes = limit_bytes
+        super().__init__(
+            f"Stream line exceeded limit ({bytes_read} bytes > {limit_bytes} bytes)"
+        )
+
+
+async def _readline_safe(
+    stream: asyncio.StreamReader,
+    max_bytes: int = MAX_STREAM_LINE_BYTES,
+    *,
+    raise_on_overflow: bool = False,
+) -> bytes:
+    """Read one line from StreamReader, draining oversized lines cleanly to newline/EOF."""
     chunks: list[bytes] = []
+    total_bytes = 0
+    overflowed = False
+
+    def _accumulate(part: bytes) -> None:
+        nonlocal total_bytes, overflowed
+        if not part:
+            return
+        total_bytes += len(part)
+        if not overflowed:
+            if total_bytes > max_bytes:
+                overflowed = True
+                chunks.clear()
+            else:
+                chunks.append(part)
+
     while True:
         try:
             part = await stream.readuntil(b"\n")
-            chunks.append(part)
-            return b"".join(chunks)
+            _accumulate(part)
+            break
         except asyncio.IncompleteReadError as exc:
-            chunks.append(exc.partial)
-            return b"".join(chunks)
+            _accumulate(exc.partial)
+            break
         except asyncio.LimitOverrunError as exc:
             if exc.consumed > 0:
                 part = await stream.readexactly(exc.consumed)
-                if sum(len(c) for c in chunks) < 8 * 1024 * 1024:
-                    chunks.append(part)
+                _accumulate(part)
             else:
-                await stream.read(65536)
+                drained = await stream.read(65536)
+                if not drained:
+                    break
+                _accumulate(drained)
+
+    if overflowed:
+        if raise_on_overflow:
+            raise StreamLineTooLongError(total_bytes, max_bytes)
+        logger.warning(
+            "Truncated oversized stream line (%d bytes > %d limit)",
+            total_bytes,
+            max_bytes,
+        )
+        return (
+            f"[stream line exceeded limit: {total_bytes} bytes > {max_bytes} bytes]\n"
+        ).encode("ascii")
+
+    return b"".join(chunks)
 
 
 class PersistentSession:

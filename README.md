@@ -1,6 +1,6 @@
 # Antigravity (`agy`) Telegram 双向控制机器人
 
-> **v1.3.1** · 把官方 Google Antigravity CLI（`agy`）的完整终端体验搬进个人 Telegram 对话框。
+> **v1.3.2** · 把官方 Google Antigravity CLI（`agy`）的完整终端体验搬进个人 Telegram 对话框。
 
 通过 Telegram 远程与本机官方 Antigravity CLI（`agy`）进行常驻多轮对话，支持一键切换模型与推理强度、实时查看上下文占用与账号剩余额度、`/compact` 保留记忆压缩、Markdown 代码块一键复制、以及终端命令 Telegram 按钮授权。
 
@@ -49,6 +49,8 @@ vim .env
 - `AGY_MODELS`：自定义 `/model` 按钮列表（留空则自动执行 `agy models` 获取）
 - `ALLOW_UNSAFE_MODE`：是否允许在 Telegram 内开启 `unsafe` 免确认模式（默认 `false` 锁定）
 - `SESSION_IDLE_MINUTES`：常驻 `agy` 子进程空闲自动休眠释放内存的分钟数（默认 `60`）
+- `TURN_IDLE_TIMEOUT_MINUTES`：单轮无输出静默超时分钟数（默认 `0` 不限时，等待审批按钮时不计时）
+- `REQUIRE_APPROVAL_HOOK`：严格钩子启动模式（默认 `false` 可选；设为 `true` 时钩子异常阻止启动）
 - `AGY_AUDIT_LOG`：审批审计日志路径（默认项目根目录 `approval_audit.jsonl`，设为 `off` 可关闭）
 - `TELEGRAM_PROXY`：访问 Telegram API 的 HTTP/SOCKS5 代理地址
 
@@ -123,7 +125,7 @@ agy-tg audit -n 20      # 查看最近命令/受控文件审批审计记录（�
 - `stream_parser.py`：`agy --output-format stream-json` 事件流解析
 - `tg_markdown.py`：Markdown → 结构化 Telegram HTML 转换与短代码块不腰斩安全分段
 - `approval_hook.py` & `hooks.json`：Antigravity `PreToolUse` 命令与受控文件授权钩子
-- `tests/` & `conftest.py`：隔离运行时文件的模块化单元测试套件（100 项）
+- `tests/` & `conftest.py`：隔离运行时文件的模块化单元测试套件（108 项）
 - `templates/`：跨机开箱可用的脱敏长期记忆（`rules/memory.md`）与按需技能模板（`skills/*/SKILL.md`）
 
 ## 安全与合规说明
