@@ -937,15 +937,57 @@ class TestReliabilityHardening(unittest.TestCase):
             await bot._enqueue_busy_prompt(42, update, ctx, "first task")
             self.assertEqual(len(bot.pending_queues[42]), 0)
 
-            # Case B: Runner pops item while notice is awaiting and then notice fails -> no crash, stays retired
-            async def _pop_then_fail(*_args: object, **_kwargs: object) -> None:
-                popped = bot.pending_queues[42].popleft()
-                popped.retired = True
-                raise TelegramError("Timeout after pop")
+            # Case B: Turn 1 finishes while Turn 2's queue notice is still in-flight -> runner waits for notice!
+            #   B1: Notice fails -> Turn 2 must NEVER execute
+            ran_prompts: list[str] = []
+            turn1_gate = asyncio.Event()
+            notice_gate = asyncio.Event()
+            notice_should_fail = [True]
 
-            bot._reply_html_card = AsyncMock(side_effect=_pop_then_fail)  # type: ignore[method-assign]
-            await bot._enqueue_busy_prompt(42, update, ctx, "second task")
+            async def _fake_run_single(cid: int, _u: object, _c: object, p: str) -> bool:
+                ran_prompts.append(p)
+                if p == "turn1":
+                    await turn1_gate.wait()
+                return False
+
+            async def _gated_notice(*_args: object, **_kwargs: object) -> object:
+                await notice_gate.wait()
+                if notice_should_fail[0]:
+                    raise TelegramError("Timeout while turn1 finished")
+                return SimpleNamespace(delete=AsyncMock(), edit_text=AsyncMock())
+
+            bot._run_single_prompt = _fake_run_single  # type: ignore[method-assign]
+            bot._reply_html_card = AsyncMock(side_effect=_gated_notice)  # type: ignore[method-assign]
+
+            t1 = asyncio.create_task(bot.execute_prompt(update, ctx, "turn1"))
+            await asyncio.sleep(0.02)
+            t2 = asyncio.create_task(bot.execute_prompt(update, ctx, "turn2-fail"))
+            await asyncio.sleep(0.02)
+            # Turn 1 finishes BEFORE Turn 2's notice resolves
+            turn1_gate.set()
+            await asyncio.sleep(0.02)
+            self.assertEqual(ran_prompts, ["turn1"])  # Turn 2 has NOT started yet
+            notice_gate.set()
+            await asyncio.gather(t1, t2)
+            self.assertEqual(ran_prompts, ["turn1"])  # Notice failed -> Turn 2 NEVER ran!
             self.assertEqual(len(bot.pending_queues[42]), 0)
+
+            #   B2: Notice succeeds -> Turn 2 runs cleanly once notice confirms
+            ran_prompts.clear()
+            turn1_gate.clear()
+            notice_gate.clear()
+            notice_should_fail[0] = False
+
+            t1b = asyncio.create_task(bot.execute_prompt(update, ctx, "turn1"))
+            await asyncio.sleep(0.02)
+            t2b = asyncio.create_task(bot.execute_prompt(update, ctx, "turn2-ok"))
+            await asyncio.sleep(0.02)
+            turn1_gate.set()
+            await asyncio.sleep(0.02)
+            self.assertEqual(ran_prompts, ["turn1"])
+            notice_gate.set()
+            await asyncio.gather(t1b, t2b)
+            self.assertEqual(ran_prompts, ["turn1", "turn2-ok"])
 
         asyncio.run(_run())
 
@@ -967,9 +1009,15 @@ class TestReliabilityHardening(unittest.TestCase):
             bot._close_session = AsyncMock()  # type: ignore[method-assign]
             bot.send_final_reply = AsyncMock(side_effect=TelegramError("Telegram down"))  # type: ignore[method-assign]
 
+            send_calls: list[str] = []
+
+            async def _slow_send_message(chat_id: int, text: str, **_kwargs: object) -> None:
+                await asyncio.sleep(0.04)
+                send_calls.append(text)
+
             fake_tg_bot = SimpleNamespace(
                 send_chat_action=AsyncMock(),
-                send_message=AsyncMock(),
+                send_message=AsyncMock(side_effect=_slow_send_message),
             )
             update = SimpleNamespace(
                 effective_chat=SimpleNamespace(id=42, type="private"),
@@ -981,20 +1029,45 @@ class TestReliabilityHardening(unittest.TestCase):
             bot._close_session.assert_not_awaited()
             self.assertEqual(list(bot._undelivered_replies[42]), ["已完成重要部署"])
 
-            # Cancel background retry task so test stays instant, then trigger redelivery explicitly
+            # Cancel background retry task so test stays instant, then race TWO concurrent redeliveries
             for task in list(bot._redelivery_tasks.values()):
                 task.cancel()
             bot._redelivery_tasks.clear()
 
-            delivered = await bot._deliver_undelivered_for_chat(42, bot=fake_tg_bot)
-            self.assertEqual(delivered, 1)
+            d1, d2 = await asyncio.gather(
+                bot._deliver_undelivered_for_chat(42, bot=fake_tg_bot),
+                bot._deliver_undelivered_for_chat(42, bot=fake_tg_bot),
+            )
+            self.assertEqual(d1 + d2, 1)
             self.assertNotIn(42, bot._undelivered_replies)
-            fake_tg_bot.send_message.assert_awaited_once()
-            sent_html = fake_tg_bot.send_message.call_args.kwargs["text"]
-            self.assertIn("补发此前未送达的回复", sent_html)
-            self.assertIn("已完成重要部署", sent_html)
+            self.assertEqual(len(send_calls), 1)
+            self.assertIn("补发此前未送达的回复", send_calls[0])
+            self.assertIn("已完成重要部署", send_calls[0])
             # agy session was only invoked once (never re-run for redelivery)
             self.assertEqual(fake_session.send_turn.await_count, 1)
+
+            # Pre-turn flush error inside _run_single_prompt must not leak typing_task or break new turn
+            bot._undelivered_replies[42].append("旧回复")
+            bot._deliver_undelivered_for_chat = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+            reader2 = asyncio.StreamReader()
+            reader2.feed_data('{"event":"result","result":"新任务正常完成"}\n'.encode("utf-8"))
+            reader2.feed_eof()
+            fake_session2 = SimpleNamespace(
+                alive=True,
+                proc=SimpleNamespace(stdout=reader2, returncode=None),
+                stderr_lines=[],
+                send_turn=AsyncMock(),
+                touch=lambda: None,
+            )
+            bot._get_or_start_session = AsyncMock(return_value=(fake_session2, False))  # type: ignore[method-assign]
+            delivered_final: list[str] = []
+
+            async def _cap_final(_u: object, _m: object, txt: str) -> None:
+                delivered_final.append(txt)
+
+            bot.send_final_reply = _cap_final  # type: ignore[method-assign]
+            await bot._run_single_prompt(42, update, context, "next-turn")
+            self.assertEqual(delivered_final, ["新任务正常完成"])
 
         asyncio.run(_run())
 

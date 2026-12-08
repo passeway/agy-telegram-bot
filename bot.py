@@ -300,6 +300,7 @@ class AgyTelegramBot(
             lambda: deque(maxlen=5)
         )
         self._redelivery_tasks: dict[int, asyncio.Task[None]] = {}
+        self._redelivery_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.pending_queues: dict[int, deque[_QueuedTurn]] = defaultdict(deque)
         self._pending_cleanup_task: asyncio.Task[None] | None = None
         self._shutting_down: bool = False
@@ -549,11 +550,33 @@ class AgyTelegramBot(
                     ):
                         await self._clear_chat_queue(chat_id)
                         break
-                    q = self.pending_queues.get(chat_id)
-                    if not q:
-                        self.running_chats.discard(chat_id)
+                    next_item: _QueuedTurn | None = None
+                    while True:
+                        q = self.pending_queues.get(chat_id)
+                        if not q:
+                            break
+                        candidate = q[0]
+                        if (
+                            candidate.notice_done is not None
+                            and not candidate.notice_done.is_set()
+                        ):
+                            await candidate.notice_done.wait()
+                            if chat_id in self.cancelled_chats or self._shutting_down:
+                                await self._clear_chat_queue(chat_id)
+                                next_item = None
+                                break
+                            continue
+                        q.popleft()
+                        if candidate.retired or not candidate.accepted:
+                            continue
+                        next_item = candidate
                         break
-                    next_item = q.popleft()
+                    if next_item is None:
+                        if chat_id in self.cancelled_chats or self._shutting_down:
+                            await self._clear_chat_queue(chat_id)
+                        else:
+                            self.running_chats.discard(chat_id)
+                        break
                     next_item.retired = True
                     next_item.retire_fallback = None
                     await self._retire_queue_notice(next_item.notice_msg)
@@ -585,10 +608,16 @@ class AgyTelegramBot(
         is_compact = prompt.lstrip().startswith("/compact")
         was_cancelled = False
 
-        if self._undelivered_replies.get(chat_id):
-            await self._deliver_undelivered_for_chat(chat_id, bot=context.bot)
-
         try:
+            if self._undelivered_replies.get(chat_id):
+                try:
+                    await self._deliver_undelivered_for_chat(chat_id, bot=context.bot)
+                except Exception as exc:
+                    logger.warning(
+                        "Pre-turn undelivered reply flush failed for chat=%s: %s",
+                        chat_id,
+                        exc,
+                    )
             async def _abort_if_cancelled() -> bool:
                 if chat_id in self.cancelled_chats or self._shutting_down:
                     await self._close_session(chat_id)
@@ -865,28 +894,31 @@ class AgyTelegramBot(
         self, chat_id: int, bot: Any | None = None
     ) -> int:
         """Attempt to deliver buffered final replies for chat_id without re-running agy."""
-        q = self._undelivered_replies.get(chat_id)
-        if not q:
-            return 0
-        tg_bot = bot or (self._bot_app.bot if self._bot_app is not None else None)
-        if tg_bot is None or not callable(getattr(tg_bot, "send_message", None)):
-            return 0
-        delivered = 0
-        while q:
-            text = q[0]
-            payload = f"📬 **补发此前未送达的回复**\n\n{text}"
-            try:
-                await self._send_direct_md(tg_bot, chat_id, payload)
-            except TelegramError as exc:
-                logger.debug(
-                    "Deferred redelivery still failing for chat=%s: %s", chat_id, exc
-                )
-                break
-            q.popleft()
-            delivered += 1
-        if not q:
-            self._undelivered_replies.pop(chat_id, None)
-        return delivered
+        lock = self._redelivery_locks[chat_id]
+        async with lock:
+            q = self._undelivered_replies.get(chat_id)
+            if not q:
+                return 0
+            tg_bot = bot or (self._bot_app.bot if self._bot_app is not None else None)
+            if tg_bot is None or not callable(getattr(tg_bot, "send_message", None)):
+                return 0
+            delivered = 0
+            while q:
+                text = q[0]
+                payload = f"📬 **补发此前未送达的回复**\n\n{text}"
+                try:
+                    await self._send_direct_md(tg_bot, chat_id, payload)
+                except TelegramError as exc:
+                    logger.debug(
+                        "Deferred redelivery still failing for chat=%s: %s", chat_id, exc
+                    )
+                    break
+                if q:
+                    q.popleft()
+                delivered += 1
+            if not q:
+                self._undelivered_replies.pop(chat_id, None)
+            return delivered
 
     async def _flush_all_undelivered_replies(self) -> int:
         total = 0

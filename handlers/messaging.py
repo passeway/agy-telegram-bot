@@ -55,6 +55,8 @@ class _QueuedTurn:
     notice_msg: Any = None
     retired: bool = False
     retire_fallback: str | None = None
+    notice_done: asyncio.Event | None = None
+    accepted: bool = True
 
 
 @dataclass
@@ -351,8 +353,11 @@ class MessagingMixin:
         items = list(q)
         q.clear()
         for item in items:
+            item.accepted = False
             item.retired = True
             item.retire_fallback = reason
+            if item.notice_done is not None:
+                item.notice_done.set()
             await self._retire_queue_notice(item.notice_msg, fallback_text=reason)
         return len(items)
 
@@ -378,6 +383,8 @@ class MessagingMixin:
             context=context,
             prompt=prompt,
             preview=short_preview,
+            notice_done=asyncio.Event(),
+            accepted=False,
         )
         q.append(item)
         pos = len(q)
@@ -398,23 +405,28 @@ class MessagingMixin:
                 "<i>当前任务结束后将自动接着执行</i>",
                 reply_markup=markup,
             )
-        except TelegramError as exc:
             if not item.retired:
-                with suppress(ValueError):
-                    q.remove(item)
-                item.retired = True
-                logger.warning(
-                    "Queue notice delivery failed for chat=%s (%s); rolled back unstarted queued prompt.",
-                    chat_id,
-                    exc,
-                )
-            else:
-                logger.warning(
-                    "Queue notice delivery failed for chat=%s (%s), but queued prompt was already popped for execution.",
-                    chat_id,
-                    exc,
-                )
+                item.accepted = True
+        except TelegramError as exc:
+            item.accepted = False
+            item.retired = True
+            with suppress(ValueError):
+                q.remove(item)
+            logger.warning(
+                "Queue notice delivery failed for chat=%s (%s); rolled back unconfirmed queued prompt.",
+                chat_id,
+                exc,
+            )
             return
+        except BaseException:
+            item.accepted = False
+            item.retired = True
+            with suppress(ValueError):
+                q.remove(item)
+            raise
+        finally:
+            if item.notice_done is not None:
+                item.notice_done.set()
         if item.retired:
             await self._retire_queue_notice(
                 item.notice_msg, fallback_text=item.retire_fallback
@@ -444,6 +456,10 @@ class MessagingMixin:
             for item in list(q):
                 if item.item_id == target_id:
                     q.remove(item)
+                    item.accepted = False
+                    item.retired = True
+                    if item.notice_done is not None:
+                        item.notice_done.set()
                     removed = True
                     break
         if removed:
