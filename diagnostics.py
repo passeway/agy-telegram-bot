@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from approval_hook import inspect_hook_health
 from audit_log import resolve_audit_log_path
-from session_runtime import load_dotenv, resolve_agy_bin
+from session_runtime import parse_dotenv_file, resolve_agy_bin
 
 CheckStatus = Literal["ok", "warn", "fail"]
 _AUDIT_PATH_UNSET = object()
@@ -31,20 +31,8 @@ class CheckResult:
 
 
 def _parse_env_keys(env_path: Path) -> dict[str, str]:
-    """Parse key=value presence from .env without mutating os.environ or exposing secrets."""
-    values: dict[str, str] = {}
-    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        if key.startswith("export "):
-            key = key[len("export ") :].strip()
-        val = val.strip().strip("'\"")
-        if key:
-            values[key] = val
-    return values
+    """Parse key=value pairs from .env via shared single-source parser."""
+    return parse_dotenv_file(env_path)
 
 
 def _check_file_mode_private(path: Path, max_group_other_mask: int = 0o077) -> tuple[bool, str]:

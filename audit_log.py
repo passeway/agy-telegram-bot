@@ -6,11 +6,12 @@ import fcntl
 import json
 import logging
 import os
-import re
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from session_runtime import parse_dotenv_file
 
 logger = logging.getLogger("agy-telegram-bot")
 
@@ -19,33 +20,11 @@ AUDIT_DISABLE_VALUES: frozenset[str] = frozenset({"off", "none", "false", "0"})
 
 
 def _read_key_from_dotenv(env_path: Path, target_key: str) -> str | None:
-    """Read a single key from a .env file without mutating os.environ."""
-    if not env_path.is_file():
-        return None
+    """Read a single key from a .env file via shared parser without mutating os.environ."""
     try:
-        lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return parse_dotenv_file(env_path).get(target_key)
     except OSError:
         return None
-    found: str | None = None
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        if key.startswith("export "):
-            key = key[len("export ") :].strip()
-        if key != target_key:
-            continue
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-            value = value[1:-1]
-        else:
-            comment_match = re.search(r"\s+#", value)
-            if comment_match:
-                value = value[: comment_match.start()].rstrip()
-        found = value
-    return found
 
 
 def resolve_audit_log_path(

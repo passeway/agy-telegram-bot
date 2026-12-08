@@ -93,11 +93,12 @@ _VALID_EFFORTS = frozenset(
 )
 
 
-def load_dotenv(env_path: Path, override: bool = False) -> None:
-    """Load key=value pairs from .env (optionally overriding existing env vars on hot restart)."""
+def parse_dotenv_file(env_path: Path) -> dict[str, str]:
+    """Parse key=value pairs from a .env file without mutating os.environ (strips export/quotes/inline comments)."""
+    values: dict[str, str] = {}
     if not env_path.is_file():
-        return
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        return values
+    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -112,7 +113,15 @@ def load_dotenv(env_path: Path, override: bool = False) -> None:
             comment_match = re.search(r"\s+#", value)
             if comment_match:
                 value = value[: comment_match.start()].rstrip()
-        if key and (override or key not in os.environ):
+        if key:
+            values[key] = value
+    return values
+
+
+def load_dotenv(env_path: Path, override: bool = False) -> None:
+    """Load key=value pairs from .env (optionally overriding existing env vars on hot restart)."""
+    for key, value in parse_dotenv_file(env_path).items():
+        if override or key not in os.environ:
             os.environ[key] = value
 
 

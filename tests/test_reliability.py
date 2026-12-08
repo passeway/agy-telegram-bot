@@ -287,6 +287,74 @@ class TestReliabilityHardening(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_self_audit_regressions_empty_path_dotenv_comments_timedelta_and_transient_retry(self) -> None:
+        import subprocess
+        import sys
+        from datetime import timedelta
+
+        from approval_hook import is_protected_file_target
+        from diagnostics import check_env_file
+        from handlers.messaging import _retry_after_seconds
+
+        # 1. P1: missing/unknown path key in write_file/edit_file fails closed (True); file_path supported
+        self.assertTrue(is_protected_file_target({}, cwd="/tmp"))
+        self.assertTrue(is_protected_file_target({"unexpected_key": "/tmp/a.txt"}, cwd="/tmp"))
+        self.assertTrue(
+            is_protected_file_target({"file_path": "/tmp/sub/.env"}, cwd="/tmp")
+        )
+
+        # 2. P2: invalid AGY_TG_CHAT_ID in Telegram mode fails closed with "deny" (not "ask")
+        hook_script = Path(__file__).resolve().parent.parent / "approval_hook.py"
+        bad_chat_env = {
+            "PATH": "/usr/bin:/bin",
+            "AGY_TG_APPROVAL_URL": "http://127.0.0.1:1/approve",
+            "AGY_TG_APPROVAL_TOKEN": "tok",
+            "AGY_TG_CHAT_ID": "not-a-number",
+        }
+        proc = subprocess.run(
+            [sys.executable, str(hook_script)],
+            input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}),
+            capture_output=True,
+            text=True,
+            env=bad_chat_env,
+            timeout=5,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(proc.stdout.strip())["decision"], "deny")
+
+        # 3. P2: diagnostics check_env_file strips inline comments consistently with load_dotenv
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "TELEGRAM_BOT_TOKEN=123:abc # bot token\n"
+                "ALLOWED_USER_IDS=42,99 # owner ids\n",
+                encoding="utf-8",
+            )
+            os.chmod(env_file, 0o600)
+            res = check_env_file(env_file)
+            self.assertEqual(res.status, "ok", msg=res.detail)
+            self.assertIn("白名单 2 人", res.detail)
+
+        # 4. P2: _retry_after_seconds handles both timedelta and numeric values without warnings
+        self.assertEqual(_retry_after_seconds(RetryAfter(timedelta(seconds=2.5))), 2.5)
+        self.assertEqual(_retry_after_seconds(RetryAfter(3)), 3.0)
+
+        # 5. P3: safe_reply_md retries once on transient network TelegramError
+        bot = AgyTelegramBot()
+
+        async def _run_retry() -> None:
+            upd = SimpleNamespace(
+                effective_message=SimpleNamespace(
+                    reply_text=AsyncMock(side_effect=[TelegramError("Transient reset"), "sent"])
+                )
+            )
+            with patch("handlers.messaging.asyncio.sleep", new=AsyncMock()):
+                out = await bot.safe_reply_md(upd, "恢复后的回复")
+            self.assertEqual(out, "sent")
+            self.assertEqual(upd.effective_message.reply_text.await_count, 2)
+
+        asyncio.run(_run_retry())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,19 @@ logger = logging.getLogger("agy-telegram-bot")
 MAX_QUEUED_PROMPTS = 3
 
 
+def _retry_after_seconds(exc: RetryAfter) -> float:
+    """Extract RetryAfter delay in seconds, compatible with both int/float and timedelta."""
+    raw = getattr(exc, "_retry_after", None)
+    if raw is None:
+        raw = getattr(exc, "retry_after", 1.0)
+    if hasattr(raw, "total_seconds"):
+        return max(0.0, float(raw.total_seconds()))
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return 1.0
+
+
 @dataclass
 class _QueuedTurn:
     item_id: str
@@ -133,18 +146,30 @@ class MessagingMixin:
                     )
                 except RetryAfter as exc:
                     if attempt == 0:
-                        await asyncio.sleep(min(float(exc.retry_after) + 0.5, 12.0))
+                        await asyncio.sleep(min(_retry_after_seconds(exc) + 0.5, 12.0))
                         continue
                     break
                 except BadRequest as exc:
                     logger.debug("HTML reply fallback to plain text: %s", exc)
                     break
+                except TelegramError as exc:
+                    if attempt == 0:
+                        logger.debug("Transient HTML reply error (%s); retrying once.", exc)
+                        await asyncio.sleep(1.0)
+                        continue
+                    raise
         for attempt in range(2):
             try:
                 return await update.effective_message.reply_text(text[:4090])
             except RetryAfter as exc:
                 if attempt == 0:
-                    await asyncio.sleep(min(float(exc.retry_after) + 0.5, 12.0))
+                    await asyncio.sleep(min(_retry_after_seconds(exc) + 0.5, 12.0))
+                    continue
+                raise
+            except TelegramError as exc:
+                if attempt == 0:
+                    logger.debug("Transient plain reply error (%s); retrying once.", exc)
+                    await asyncio.sleep(1.0)
                     continue
                 raise
 
@@ -168,12 +193,13 @@ class MessagingMixin:
                     )
                     return True
                 except RetryAfter as exc:
+                    wait_secs = _retry_after_seconds(exc)
                     if retry_on_rate_limit and attempt == 0:
-                        await asyncio.sleep(min(float(exc.retry_after) + 0.5, 12.0))
+                        await asyncio.sleep(min(wait_secs + 0.5, 12.0))
                         continue
                     logger.debug(
                         "Rate-limited during HTML edit (%ss); %s.",
-                        exc.retry_after,
+                        wait_secs,
                         "fallback needed" if retry_on_rate_limit else "skipping preview",
                     )
                     return False
@@ -193,7 +219,7 @@ class MessagingMixin:
                 return True
             except RetryAfter as exc:
                 if retry_on_rate_limit and attempt == 0:
-                    await asyncio.sleep(min(float(exc.retry_after) + 0.5, 12.0))
+                    await asyncio.sleep(min(_retry_after_seconds(exc) + 0.5, 12.0))
                     continue
                 return False
             except BadRequest as exc:

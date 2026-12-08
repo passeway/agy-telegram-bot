@@ -199,10 +199,15 @@ def is_protected_file_target(
         tool_args.get("Path")
         or tool_args.get("path")
         or tool_args.get("TargetFile")
+        or tool_args.get("file_path")
+        or tool_args.get("FilePath")
+        or tool_args.get("target_path")
+        or tool_args.get("Destination")
         or ""
     ).strip()
     if not raw_path:
-        return False
+        # Fail-closed: if a write/edit tool payload omits or renames its path field, require approval.
+        return True
 
     base_cwd = Path(cwd) if cwd else Path.cwd()
     candidate = Path(raw_path).expanduser()
@@ -540,7 +545,12 @@ def main() -> int:
     try:
         chat_id = int(raw_chat_id)
     except ValueError:
-        emit({"decision": "ask"})
+        emit(
+            {
+                "decision": "deny",
+                "reason": "Invalid AGY_TG_CHAT_ID in Telegram approval environment.",
+            }
+        )
         return 0
 
     try:
