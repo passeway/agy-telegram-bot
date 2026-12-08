@@ -1117,6 +1117,33 @@ class TestReliabilityHardening(unittest.TestCase):
                 list(bot2._undelivered_replies[42]), ["B", "C", "D", "E", "F"]
             )
 
+            # CancelledError during redelivery restores in-flight item to buffer front
+            bot2._undelivered_replies[42].clear()
+            bot2._undelivered_replies[42].extend(["M1", "M2"])
+            cancel_started = asyncio.Event()
+
+            async def _hang_send(chat_id: int, text: str, **_kwargs: object) -> None:
+                cancel_started.set()
+                await asyncio.sleep(10)
+
+            hang_bot = SimpleNamespace(send_message=AsyncMock(side_effect=_hang_send))
+            t_redel = asyncio.create_task(
+                bot2._deliver_undelivered_for_chat(42, bot=hang_bot)
+            )
+            await cancel_started.wait()
+            t_redel.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t_redel
+            self.assertEqual(list(bot2._undelivered_replies[42]), ["M1", "M2"])
+
+            # Unexpected non-TelegramError exception during redelivery also restores item
+            boom_bot = SimpleNamespace(
+                send_message=AsyncMock(side_effect=RuntimeError("unexpected socket boom"))
+            )
+            with self.assertRaises(RuntimeError):
+                await bot2._deliver_undelivered_for_chat(42, bot=boom_bot)
+            self.assertEqual(list(bot2._undelivered_replies[42]), ["M1", "M2"])
+
         asyncio.run(_run())
 
     def test_file_approval_card_uses_unified_path_keys_and_denies_unknown_path(self) -> None:

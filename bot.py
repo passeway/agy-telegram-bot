@@ -984,6 +984,10 @@ class AgyTelegramBot(
                         "Deferred redelivery still failing for chat=%s: %s", chat_id, exc
                     )
                     break
+                except BaseException:
+                    if q.maxlen is None or len(q) < q.maxlen:
+                        q.appendleft(text)
+                    raise
                 delivered += 1
             if not q:
                 self._undelivered_replies.pop(chat_id, None)
