@@ -25,6 +25,7 @@ MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # Telegram Bot API download limit (20 MiB)
 MAX_STREAM_LINE_BYTES = 8 * 1024 * 1024  # Max single NDJSON event line retained in RAM (8 MiB)
 CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$")
 MODEL_SPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+AGENT_SPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$")
 _UNSAFE_FILENAME_RE = re.compile(r"[\x00-\x1f\x7f/\\:*?\"<>|\r\n]+")
 _SLASH_CMD_RE = re.compile(r"^/([A-Za-z0-9_-]+)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$", re.DOTALL)
 _BLOCKED_PASSTHROUGH_HINTS: dict[str, str] = {
@@ -72,6 +73,14 @@ def is_valid_model_spec(value: str) -> bool:
     return bool(MODEL_SPEC_RE.fullmatch(spec))
 
 
+def is_valid_agent_spec(value: str) -> bool:
+    """Validate a user-supplied agent name to prevent CLI flag injection."""
+    spec = (value or "").strip()
+    if not spec or ".." in spec:
+        return False
+    return bool(AGENT_SPEC_RE.fullmatch(spec))
+
+
 def sanitize_upload_filename(raw_name: str | None, fallback: str = "file") -> str:
     """Sanitize a Telegram upload filename for safe local storage and prompt interpolation."""
     base = Path(raw_name or "").name.strip()
@@ -89,7 +98,7 @@ def sanitize_upload_filename(raw_name: str | None, fallback: str = "file") -> st
 
 _VALID_MODES = frozenset({"accept-edits", "auto", "plan"})
 _VALID_EFFORTS = frozenset(
-    {"", "minimal", "low", "medium", "med", "high", "xhigh", "extra-high", "max"}
+    {"", "none", "minimal", "low", "medium", "med", "high", "xhigh", "extra-high", "max"}
 )
 
 
@@ -210,6 +219,13 @@ class BotStateStore:
                     and raw_mode.strip().lower() in _VALID_MODES
                     else self.defaults.mode
                 )
+                raw_agent = cfg.get("agent", self.defaults.agent)
+                agent = (
+                    raw_agent.strip()
+                    if isinstance(raw_agent, str)
+                    and (not raw_agent.strip() or is_valid_agent_spec(raw_agent))
+                    else self.defaults.agent
+                )
                 self.chats[cid] = ChatConfig(
                     conversation_id=conv_id,
                     workdir=workdir,
@@ -221,6 +237,7 @@ class BotStateStore:
                         cfg.get("skip_permissions", self.defaults.skip_permissions)
                     ),
                     verbose=bool(cfg.get("verbose", self.defaults.verbose)),
+                    agent=agent,
                 )
         except Exception as exc:
             logger.warning("Failed to load state file %s: %s", self.path, exc)

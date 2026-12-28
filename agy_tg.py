@@ -98,6 +98,7 @@ def _read_sessions_summary(state_file: Path) -> list[dict[str, Any]]:
                 "workdir": cfg.get("workdir") or "",
                 "model": cfg.get("model") or "(默认)",
                 "effort": cfg.get("effort") or "",
+                "agent": cfg.get("agent") or "",
                 "mode": "unsafe" if cfg.get("skip_permissions") else (cfg.get("mode") or "accept-edits"),
                 "sandbox": bool(cfg.get("sandbox", True)),
             }
@@ -194,9 +195,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     for s in sessions:
         conv = s["conversation_id"] or "(新会话)"
         eff = f"/{s['effort']}" if s["effort"] else ""
+        ag = f" | agent={s['agent']}" if s.get("agent") else ""
         sb = "sandbox=on" if s["sandbox"] else "sandbox=off"
         lines.append(
-            f"  - chat={s['chat_id']} | mode={s['mode']} | {sb} | model={s['model']}{eff}"
+            f"  - chat={s['chat_id']} | mode={s['mode']} | {sb} | model={s['model']}{eff}{ag}"
         )
         lines.append(f"    workdir={s['workdir']} | conv={conv}")
     print("\n".join(lines))

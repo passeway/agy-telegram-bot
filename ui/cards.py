@@ -112,8 +112,11 @@ class CardsMixin:
         verbose_badge = "开启" if cfg.verbose else "关闭"
         hook_warn_line = ""
         if self.should_enable_approval(cfg):
+            req_timeout = int(getattr(self, "approval_timeout", 120))
             hook_ok, hook_detail = (
-                hook_health if hook_health is not None else inspect_hook_health()
+                hook_health
+                if hook_health is not None
+                else inspect_hook_health(required_timeout=req_timeout)
             )
             if not hook_ok:
                 hook_warn_line = f"\n· ⚠️ 钩子 <i>{_h(hook_detail)}</i>"
@@ -124,10 +127,11 @@ class CardsMixin:
         if diag_summary:
             diag_warn_line = f"\n· ⚠️ 自检 <i>{_h(diag_summary)}</i>"
 
+        agent_line = f"\n角色  <code>{_h(cfg.agent)}</code>" if cfg.agent else ""
         text = (
             "▎<b>Antigravity 会话面板</b>\n\n"
             f"<blockquote>{run_state}\n"
-            f"模型  {model_html}\n"
+            f"模型  {model_html}{agent_line}\n"
             f"目录  <code>{_h(cfg.workdir)}</code></blockquote>\n\n"
             f"{ctx_section}\n\n"
             "▸ <b>运行配置</b>\n"
@@ -378,6 +382,64 @@ class CardsMixin:
         )
         return text, InlineKeyboardMarkup(rows)
 
+    def _build_agent_picker(
+        self: Any,
+        cfg: ChatConfig,
+        agents: list[tuple[str, str]],
+        notice: str | None = None,
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        cur_block = (
+            f"当前 Agent  <code>{_h(cfg.agent)}</code>"
+            if cfg.agent
+            else "当前 Agent  <b>默认</b> <i>(未指定 --agent)</i>"
+        )
+        lines = ["▎<b>选择 Agent</b>", "", f"<blockquote>{cur_block}</blockquote>"]
+        if agents:
+            lines.append("\n▸ <b>本机可用 Agent</b>")
+            for idx, (name, desc) in enumerate(agents[:20], start=1):
+                mark = "✅ " if cfg.agent == name else ""
+                desc_part = f" — <i>{_h(desc[:60])}</i>" if desc else ""
+                lines.append(f"{idx}. {mark}<code>{_h(name)}</code>{desc_part}")
+        else:
+            lines.append(
+                "\n<i>当前未检测到自定义 Agent，可点击刷新或发送 <code>/agent &lt;名称&gt;</code> 手动指定</i>"
+            )
+        if notice:
+            lines.append(f"\n⚠️ <i>{_h(notice)}</i>")
+        text = "\n".join(lines)
+
+        rows: list[list[InlineKeyboardButton]] = [
+            [
+                InlineKeyboardButton(
+                    f"{'✅ ' if not cfg.agent else ''}默认 Agent",
+                    callback_data="agent:default",
+                )
+            ]
+        ]
+        pair: list[InlineKeyboardButton] = []
+        for idx, (name, _desc) in enumerate(agents[:20]):
+            mark = "✅ " if cfg.agent == name else ""
+            label = f"{mark}{name}"
+            if len(label) > 28:
+                label = label[:25] + "..."
+            cb = f"agent:set:{name}"
+            if len(cb.encode("utf-8")) > 64:
+                cb = f"agent:idx:{idx}"
+            pair.append(InlineKeyboardButton(label, callback_data=cb))
+            if len(pair) == 2:
+                rows.append(pair)
+                pair = []
+        if pair:
+            rows.append(pair)
+
+        rows.append(
+            [
+                InlineKeyboardButton("🔄 刷新列表", callback_data="agent:refresh"),
+                InlineKeyboardButton("📊 状态面板", callback_data="status:refresh"),
+            ]
+        )
+        return text, InlineKeyboardMarkup(rows)
+
     def _build_settings_card(
         self: Any, cfg: ChatConfig, chat_id: int | None = None
     ) -> tuple[str, InlineKeyboardMarkup]:
@@ -395,13 +457,16 @@ class CardsMixin:
             else ""
         )
         if allowed_cmds:
-            shown = ", ".join(f"<code>{_h(k)}</code>" for k in allowed_cmds[:12])
+            def _fmt_allow(k: str) -> str:
+                return "改 Bot 业务代码" if k == "edit:bot-code" else k
+
+            shown = ", ".join(f"<code>{_h(_fmt_allow(k))}</code>" for k in allowed_cmds[:12])
             more = (
                 f" <i>等共 {len(allowed_cmds)} 项</i>"
                 if len(allowed_cmds) > 12
                 else ""
             )
-            allow_block = f"\n\n▸ <b>本会话已放行命令</b>\n· {shown}{more}"
+            allow_block = f"\n\n▸ <b>本会话已放行项</b>\n· {shown}{more}"
         else:
             allow_block = ""
 
@@ -416,8 +481,8 @@ class CardsMixin:
             f"终端沙箱  <code>{sandbox_str}</code>\n"
             f"详细进度  <code>{verbose_str}</code>{allow_summary}</blockquote>\n\n"
             "▸ <b>模式说明</b>\n"
-            "· <code>accept-edits</code> — 改文件自动放行，命令走按钮授权\n"
-            "· <code>auto</code> — 由 agy 按风险自动判断\n"
+            "· <code>accept-edits</code> — 改文件自动放行，每条命令走按钮授权\n"
+            "· <code>auto</code> — 沙箱内命令自动放行，出沙箱与敏感操作走按钮授权\n"
             "· <code>plan</code> — 只读规划，不修改任何文件\n"
             f"· <code>unsafe</code> — {unsafe_desc}{allow_block}"
         )

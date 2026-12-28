@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from approval_hook import inspect_hook_health
+from approval_hook import inspect_hook_health, resolve_approval_timeout
 from audit_log import resolve_audit_log_path
 from session_runtime import parse_dotenv_file, resolve_agy_bin
 
@@ -148,8 +148,14 @@ def check_state_file(state_file: Path) -> CheckResult:
     )
 
 
-def check_hooks(hooks_path: Path | None = None, app_dir: Path | None = None) -> CheckResult:
-    ok, detail = inspect_hook_health(hooks_path)
+def check_hooks(
+    hooks_path: Path | None = None,
+    app_dir: Path | None = None,
+    *,
+    env_file: Path | None = None,
+) -> CheckResult:
+    req_timeout = resolve_approval_timeout(app_dir=app_dir, env_file=env_file)
+    ok, detail = inspect_hook_health(hooks_path, required_timeout=req_timeout)
     if ok:
         return CheckResult(name="hooks", status="ok", detail=detail)
     install_cmd = (
@@ -329,7 +335,7 @@ def run_startup_diagnostics(
     checks = [
         check_env_file(resolved_env),
         check_state_file(resolved_state),
-        check_hooks(hooks_path=hooks_path, app_dir=app_dir),
+        check_hooks(hooks_path=hooks_path, app_dir=app_dir, env_file=resolved_env),
     ]
     if check_cli:
         checks.append(check_agy_cli(agy_bin=agy_bin))

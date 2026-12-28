@@ -17,6 +17,7 @@ from agy_telemetry import (
     _h,
     format_agy_usage_output,
     has_explicit_effort_suffix,
+    parse_agy_agents_output,
     parse_agy_credits_output,
     parse_agy_models_output,
 )
@@ -158,6 +159,8 @@ class SessionServiceMixin:
         active_effort = cfg.effort or self.effort
         if active_effort and not has_explicit_effort_suffix(cfg.model):
             cmd.extend(["--effort", active_effort])
+        if cfg.agent:
+            cmd.extend(["--agent", cfg.agent])
         if cfg.sandbox:
             cmd.append("--sandbox")
         if cfg.skip_permissions:
@@ -195,6 +198,8 @@ class SessionServiceMixin:
     ) -> dict[str, str]:
         """Construct child env for persistent agy session with runtime bridge & audit paths."""
         env = self._build_child_env(strict=bool(getattr(self, "strict_env", False)))
+        env["AGY_TG_MODE"] = "unsafe" if cfg.skip_permissions else (cfg.mode or "accept-edits")
+        env["AGY_TG_SANDBOX"] = "1" if cfg.sandbox else "0"
         if cfg.skip_permissions:
             env["AGY_TG_SKIP_PERMS"] = "1"
         if getattr(self, "require_file_approval", False):
@@ -503,3 +508,42 @@ class SessionServiceMixin:
         snippet = (err_txt or out_txt).strip().splitlines()
         hint = snippet[0][:120] if snippet else f"exit code={rc}"
         return list(self._cached_models), f"未能从 `agy models` 解析出模型列表（{hint}）"
+
+    async def fetch_available_agents(
+        self: Any, force_refresh: bool = False
+    ) -> tuple[list[tuple[str, str]], str | None]:
+        now = time.monotonic()
+        cached = getattr(self, "_cached_agents", None) or []
+        cached_at = float(getattr(self, "_agents_cached_at", 0.0) or 0.0)
+        if not force_refresh and cached and (now - cached_at) < self._get_model_cache_ttl():
+            return list(cached), None
+
+        rc_json, out_json, _ = await self._run_agy_subcommand(
+            "agents", ["--json"], "获取 Agent 列表超时"
+        )
+        if rc_json == 0:
+            agents = parse_agy_agents_output(out_json)
+            if agents:
+                self._cached_agents = agents
+                self._agents_cached_at = time.monotonic()
+                return list(agents), None
+
+        rc, out_txt, err_txt = await self._run_agy_subcommand(
+            "agents", [], "获取 Agent 列表超时"
+        )
+        agents = parse_agy_agents_output(out_txt)
+        if not agents and err_txt:
+            agents = parse_agy_agents_output(err_txt)
+        if agents:
+            self._cached_agents = agents
+            self._agents_cached_at = time.monotonic()
+            return list(agents), None
+
+        if rc == 0:
+            self._cached_agents = []
+            self._agents_cached_at = time.monotonic()
+            return [], None
+
+        snippet = (err_txt or out_txt).strip().splitlines()
+        hint = snippet[0][:120] if snippet else f"exit code={rc}"
+        return list(cached), f"未能从 `agy agents` 获取列表（{hint}）"

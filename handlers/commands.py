@@ -29,7 +29,11 @@ from agy_telemetry import (
 )
 from approval_hook import inspect_hook_health
 from services import is_workdir_allowed
-from session_runtime import is_valid_conversation_id, is_valid_model_spec
+from session_runtime import (
+    is_valid_agent_spec,
+    is_valid_conversation_id,
+    is_valid_model_spec,
+)
 
 logger = logging.getLogger("agy-telegram-bot")
 
@@ -60,6 +64,7 @@ class CommandHandlersMixin:
             "▸ <b>运行配置</b>\n"
             "· /model — 选择模型与推理强度\n"
             "· /effort — 单独切换当前模型推理强度\n"
+            "· /agent — 查看或切换自定义 Agent\n"
             "· /mode — 切换权限模式\n"
             "· /sandbox — 开关终端沙箱\n"
             "· /verbose — 开关进度与尾注\n"
@@ -138,9 +143,10 @@ class CommandHandlersMixin:
         self: Any, cfg: ChatConfig
     ) -> tuple[ContextStats | None, tuple[bool, str] | None]:
         if self.should_enable_approval(cfg):
+            req_timeout = int(getattr(self, "approval_timeout", 120))
             return await asyncio.gather(
                 asyncio.to_thread(read_context_stats, cfg.conversation_id),
-                asyncio.to_thread(inspect_hook_health),
+                asyncio.to_thread(inspect_hook_health, required_timeout=req_timeout),
             )
         ctx_stats = await asyncio.to_thread(read_context_stats, cfg.conversation_id)
         return ctx_stats, None
@@ -465,7 +471,7 @@ class CommandHandlersMixin:
         valid = ("default", "reset", "none", "minimal", "low", "medium", "high", "xhigh", "max")
         if val not in valid:
             await update.effective_message.reply_text(
-                "❌ 无效推理强度。可选: <code>low, medium, high, xhigh, max, default</code>",
+                "❌ 无效推理强度。可选: <code>low, medium, high, xhigh, max, none, default</code>",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -474,7 +480,7 @@ class CommandHandlersMixin:
 
         if active_fam_idx >= 0 and not families[active_fam_idx].uses_effort_flag:
             fam = families[active_fam_idx]
-            target_tier = "standard" if val in ("default", "reset", "none") else val
+            target_tier = "standard" if val in ("default", "reset") else val
             matched = next((v for v in fam.variants if v.tier == target_tier), None)
             if matched is None:
                 avail = ", ".join(v.tier for v in fam.variants)
@@ -487,7 +493,7 @@ class CommandHandlersMixin:
             cfg.effort = ""
             desc = matched.label
         else:
-            cfg.effort = "" if val in ("default", "reset", "none") else val
+            cfg.effort = "" if val in ("default", "reset") else val
             desc = cfg.effort or "(默认)"
 
         self.store.save()
@@ -496,6 +502,102 @@ class CommandHandlersMixin:
             f"⚡ 推理强度已更新: <code>{_h(desc)}</code>",
             parse_mode=ParseMode.HTML,
         )
+
+    async def cmd_agent(
+        self: Any, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        if not self.is_allowed(update):
+            return
+        chat_id = update.effective_chat.id
+        cfg = self.store.get(chat_id)
+        if not context.args:
+            agents, err = await self.fetch_available_agents(force_refresh=False)
+            self._recent_agents_cache[chat_id] = agents
+            text, markup = self._build_agent_picker(cfg, agents, notice=err)
+            await self._reply_html_card(update, text, reply_markup=markup)
+            return
+        val = " ".join(context.args).strip()
+        is_reset = val.lower() in ("default", "reset", "none")
+        if not is_reset and not is_valid_agent_spec(val):
+            await update.effective_message.reply_text(
+                "❌ 无效的 Agent 名称格式（仅允许字母、数字、<code>._:/-</code>，且不能以 <code>-</code> 开头）。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        if await self._reject_if_running(update, chat_id):
+            return
+        cfg.agent = "" if is_reset else val
+        self.store.save()
+        await self._restart_session_bg(chat_id)
+        await update.effective_message.reply_text(
+            f"🧩 Agent 已切换为: <code>{_h(cfg.agent or '(默认)')}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def on_agent_callback(
+        self: Any, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        query = update.callback_query
+        if not query:
+            return
+        if not self.is_allowed(update):
+            await query.answer("无权操作", show_alert=True)
+            return
+        chat = update.effective_chat
+        if not chat:
+            await query.answer()
+            return
+        chat_id = chat.id
+        cfg = self.store.get(chat_id)
+        data = query.data or ""
+
+        if data == "agent:refresh":
+            await query.answer("正在刷新 Agent 列表...")
+            agents, err = await self.fetch_available_agents(force_refresh=True)
+            self._recent_agents_cache[chat_id] = agents
+            text, markup = self._build_agent_picker(cfg, agents, notice=err)
+            await self._edit_html_card(query, text, reply_markup=markup)
+            return
+
+        if self._is_chat_busy(chat_id):
+            await query.answer("⏳ 当前有任务运行中，请等待完成或先 /stop", show_alert=True)
+            return
+
+        agents, err = await self.fetch_available_agents(force_refresh=False)
+        self._recent_agents_cache[chat_id] = agents
+        changed = False
+        if data == "agent:default":
+            changed = bool(cfg.agent)
+            cfg.agent = ""
+            toast = "已恢复默认 Agent"
+        elif data.startswith("agent:set:"):
+            target = data[len("agent:set:") :].strip()
+            if not is_valid_agent_spec(target):
+                await query.answer("无效的 Agent 名称", show_alert=True)
+                return
+            changed = cfg.agent != target
+            cfg.agent = target
+            toast = f"已切换为 {target}"
+        elif data.startswith("agent:idx:"):
+            try:
+                idx = int(data[len("agent:idx:") :])
+                target = self._recent_agents_cache.get(chat_id, [])[idx][0]
+            except (IndexError, ValueError):
+                await query.answer("列表已过期，请刷新", show_alert=True)
+                return
+            changed = cfg.agent != target
+            cfg.agent = target
+            toast = f"已切换为 {target}"
+        else:
+            await query.answer()
+            return
+
+        if changed:
+            self.store.save()
+            await self._restart_session_bg(chat_id)
+        await query.answer(toast)
+        text, markup = self._build_agent_picker(cfg, agents, notice=err)
+        await self._edit_html_card(query, text, reply_markup=markup)
 
     async def on_model_callback(
         self: Any, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -796,6 +898,11 @@ class CommandHandlersMixin:
                     pass
                 return
             await query.answer("正在重启...")
+            if getattr(self, "_undelivered_replies", None):
+                with suppress(asyncio.TimeoutError, Exception):
+                    await asyncio.wait_for(
+                        self._flush_all_undelivered_replies(), timeout=3.0
+                    )
             msg_id = query.message.message_id if query.message else None
             try:
                 await query.edit_message_text(

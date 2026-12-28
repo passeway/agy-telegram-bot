@@ -65,7 +65,7 @@ from agy_telemetry import (
     read_memory_snapshot,
 )
 from approval_bridge import ApprovalBridge
-from approval_hook import inspect_hook_health
+from approval_hook import inspect_hook_health, resolve_approval_timeout
 from audit_log import resolve_audit_log_path
 from diagnostics import (
     CheckResult,
@@ -80,12 +80,18 @@ from handlers import (
     _QueuedTurn,
 )
 from services import (
+    PartialReplyDeliveryError,
+    RedeliveryMixin,
     SessionServiceMixin,
     WorkdirNotAllowedError,
     WorkdirNotFoundError,
     _BOT_PRIVATE_ENV_KEYS,
+    export_hot_restart_env,
     parse_allowed_workdirs,
+    pop_hot_restart_prev_state,
+    resolve_security_policy,
 )
+from services.redelivery import _PARTIAL_REDELIVERY_HEADER
 from session_runtime import (
     MAX_UPLOAD_BYTES,
     BotStateStore,
@@ -126,6 +132,7 @@ BOT_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand("cd", "切换当前对话的工作目录"),
     BotCommand("model", "先选模型再选推理强度"),
     BotCommand("effort", "切换当前模型的推理强度"),
+    BotCommand("agent", "查看或切换自定义 Agent"),
     BotCommand("mode", "切换执行权限模式"),
     BotCommand("sandbox", "开启或关闭终端沙箱"),
     BotCommand("verbose", "开启或关闭工具调用进度显示"),
@@ -152,70 +159,31 @@ def _resolve_audit_log_path() -> Path | None:
 
 class AgyTelegramBot(
     SessionServiceMixin,
+    RedeliveryMixin,
     CardsMixin,
     CommandHandlersMixin,
     MessagingMixin,
 ):
     def __init__(self) -> None:
-        hot_restart = os.environ.pop("AGY_TG_HOT_RESTART", "") == "1"
-        prev_allow_unsafe = os.environ.pop("AGY_TG_PREV_ALLOW_UNSAFE", None)
-        prev_allow_sandbox_off = os.environ.pop("AGY_TG_PREV_ALLOW_SANDBOX_OFF", None)
-        prev_allowed_users = os.environ.pop("AGY_TG_PREV_ALLOWED_USERS", None)
-        prev_agy_bin = os.environ.pop("AGY_TG_PREV_AGY_BIN", None)
-        prev_path = os.environ.pop("AGY_TG_PREV_PATH", None)
-        prev_require_hook = os.environ.pop("AGY_TG_PREV_REQUIRE_HOOK", None)
-        prev_require_file_approval = os.environ.pop(
-            "AGY_TG_PREV_REQUIRE_FILE_APPROVAL", None
-        )
-        prev_deny_unknown_tools = os.environ.pop("AGY_TG_PREV_DENY_UNKNOWN_TOOLS", None)
-        prev_strict_env = os.environ.pop("AGY_TG_PREV_STRICT_ENV", None)
-        prev_allowed_workdirs = os.environ.pop("AGY_TG_PREV_ALLOWED_WORKDIRS", None)
+        hot_restart, prev_state = pop_hot_restart_prev_state()
         load_dotenv(BASE_DIR / ".env", override=hot_restart)
-
-        if hot_restart and prev_path is not None:
-            if os.environ.get("PATH", "") != prev_path:
-                logger.warning(
-                    "Blocked PATH modification across hot /restart; requires SSH systemctl restart."
-                )
-            os.environ["PATH"] = prev_path
-        self._startup_path: str = os.environ.get("PATH", "")
 
         self.token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         if not self.token:
             raise RuntimeError("Missing required environment variable: TELEGRAM_BOT_TOKEN")
 
-        raw_allowed = os.environ.get("ALLOWED_USER_IDS", "").strip()
-        parsed_allowed: set[int] = set()
-        for part in raw_allowed.split(","):
-            part = part.strip()
-            if part:
-                parsed_allowed.add(int(part))
-        if hot_restart and prev_allowed_users is not None:
-            frozen_allowed = {
-                int(part.strip())
-                for part in prev_allowed_users.split(",")
-                if part.strip()
-            }
-            if frozen_allowed:
-                if parsed_allowed != frozen_allowed:
-                    logger.warning(
-                        "Blocked ALLOWED_USER_IDS change across hot /restart; requires SSH systemctl restart."
-                    )
-                parsed_allowed = frozen_allowed
-        self.allowed_users: set[int] = parsed_allowed
-        if not self.allowed_users:
-            raise RuntimeError(
-                "ALLOWED_USER_IDS must be set with at least one numeric Telegram user ID."
-            )
+        policy = resolve_security_policy(hot_restart, prev_state)
+        self._startup_path: str = policy.startup_path
+        self.allowed_users: set[int] = policy.allowed_users
+        self.agy_bin: str = policy.agy_bin
+        self.allowed_workdirs: tuple[Path, ...] = policy.allowed_workdirs
+        self.require_approval_hook: bool = policy.require_approval_hook
+        self.require_file_approval: bool = policy.require_file_approval
+        self.deny_unknown_tools: bool = policy.deny_unknown_tools
+        self.strict_env: bool = policy.strict_env
+        self.allow_sandbox_off: bool = policy.allow_sandbox_off
+        self.allow_unsafe_mode: bool = policy.allow_unsafe_mode
 
-        resolved_bin = resolve_agy_bin()
-        if hot_restart and prev_agy_bin:
-            if resolved_bin != prev_agy_bin:
-                logger.warning(
-                    "Blocked AGY_BIN change across hot /restart; requires SSH systemctl restart."
-                )
-            resolved_bin = prev_agy_bin
-        self.agy_bin = resolved_bin
         self.effort = os.environ.get("AGY_EFFORT", "").strip()
         self.print_timeout = os.environ.get("AGY_TIMEOUT", "0").strip()
         self.proxy_url = (
@@ -246,92 +214,27 @@ class AgyTelegramBot(
         except ValueError:
             turn_idle_mins = 0.0
         self.turn_idle_timeout: float = turn_idle_mins * 60.0
-        raw_require_hook = parse_bool(
-            os.environ.get("REQUIRE_APPROVAL_HOOK"), default=False
+        self.approval_timeout: float = float(
+            resolve_approval_timeout(
+                app_dir=BASE_DIR, default=int(APPROVAL_TIMEOUT)
+            )
         )
-        if hot_restart and prev_require_hook == "1" and not raw_require_hook:
-            logger.warning(
-                "Blocked REQUIRE_APPROVAL_HOOK downgrade across hot /restart; requires SSH systemctl restart."
-            )
-            raw_require_hook = True
-        self.require_approval_hook: bool = raw_require_hook
-
-        raw_require_file_approval = parse_bool(
-            os.environ.get("AGY_REQUIRE_FILE_APPROVAL"), default=False
-        )
-        if hot_restart and prev_require_file_approval == "1" and not raw_require_file_approval:
-            logger.warning(
-                "Blocked AGY_REQUIRE_FILE_APPROVAL downgrade across hot /restart; requires SSH systemctl restart."
-            )
-            raw_require_file_approval = True
-        self.require_file_approval: bool = raw_require_file_approval
-
-        raw_deny_unknown = parse_bool(
-            os.environ.get("AGY_DENY_UNKNOWN_TOOLS"), default=False
-        )
-        if hot_restart and prev_deny_unknown_tools == "1" and not raw_deny_unknown:
-            logger.warning(
-                "Blocked AGY_DENY_UNKNOWN_TOOLS downgrade across hot /restart; requires SSH systemctl restart."
-            )
-            raw_deny_unknown = True
-        self.deny_unknown_tools: bool = raw_deny_unknown
-
-        raw_strict_env = parse_bool(os.environ.get("AGY_STRICT_ENV"), default=False)
-        if hot_restart and prev_strict_env == "1" and not raw_strict_env:
-            logger.warning(
-                "Blocked AGY_STRICT_ENV downgrade across hot /restart; requires SSH systemctl restart."
-            )
-            raw_strict_env = True
-        self.strict_env: bool = raw_strict_env
-
-        raw_allowed_workdirs = parse_allowed_workdirs(os.environ.get("ALLOWED_WORKDIRS"))
-        if hot_restart and prev_allowed_workdirs:
-            frozen_workdirs = parse_allowed_workdirs(prev_allowed_workdirs)
-            if frozen_workdirs and raw_allowed_workdirs != frozen_workdirs:
-                logger.warning(
-                    "Blocked ALLOWED_WORKDIRS modification across hot /restart; requires SSH systemctl restart."
-                )
-                raw_allowed_workdirs = frozen_workdirs
-        self.allowed_workdirs: tuple[Path, ...] = raw_allowed_workdirs
 
         UPLOAD_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         with suppress(OSError):
             os.chmod(UPLOAD_DIR, 0o700)
         home_dir = str(Path.home())
         default_workdir = os.environ.get("AGY_WORKDIR", home_dir).strip() or home_dir
-        env_sandbox = parse_bool(os.environ.get("AGY_SANDBOX"), default=True)
-        raw_allow_sandbox_off = parse_bool(
-            os.environ.get("ALLOW_SANDBOX_OFF"), default=False
-        ) or (not env_sandbox)
-        if hot_restart and prev_allow_sandbox_off == "0" and raw_allow_sandbox_off:
-            logger.warning(
-                "Blocked ALLOW_SANDBOX_OFF escalation across hot /restart; requires SSH systemctl restart."
-            )
-            raw_allow_sandbox_off = False
-        self.allow_sandbox_off: bool = raw_allow_sandbox_off
-
-        env_skip_perms = parse_bool(
-            os.environ.get("AGY_SKIP_PERMISSIONS"), default=False
-        )
-        raw_allow_unsafe = (
-            parse_bool(os.environ.get("ALLOW_UNSAFE_MODE"), default=False)
-            or env_skip_perms
-        )
-        if hot_restart and prev_allow_unsafe == "0" and raw_allow_unsafe:
-            logger.warning(
-                "Blocked ALLOW_UNSAFE_MODE escalation across hot /restart; requires SSH systemctl restart."
-            )
-            raw_allow_unsafe = False
-        self.allow_unsafe_mode: bool = raw_allow_unsafe
         defaults = ChatConfig(
             conversation_id=None,
             workdir=default_workdir,
             model=os.environ.get("AGY_MODEL", "").strip(),
             effort=self.effort,
             mode=os.environ.get("AGY_MODE", "accept-edits").strip() or "accept-edits",
-            sandbox=(True if not self.allow_sandbox_off else env_sandbox),
-            skip_permissions=(env_skip_perms and self.allow_unsafe_mode),
+            sandbox=(True if not self.allow_sandbox_off else policy.env_sandbox),
+            skip_permissions=(policy.env_skip_perms and self.allow_unsafe_mode),
             verbose=parse_bool(os.environ.get("AGY_VERBOSE"), default=False),
+            agent=os.environ.get("AGY_AGENT", "").strip(),
         )
         self.store = BotStateStore(STATE_FILE, defaults)
         state_hardened = False
@@ -350,14 +253,18 @@ class AgyTelegramBot(
         self.env_models = parse_env_models(os.environ.get("AGY_MODELS", ""))
         self._cached_models: list[tuple[str, str]] = []
         self._models_cached_at: float = 0.0
+        self._cached_agents: list[tuple[str, str]] = []
+        self._agents_cached_at: float = 0.0
+        self._recent_agents_cache: dict[int, list[tuple[str, str]]] = {}
         self._recent_sessions_cache: dict[int, list[SessionSummary]] = {}
         self._startup_checks: list[CheckResult] = []
         self._bot_app: Application | None = None
         self.audit_log_path: Path | None = _resolve_audit_log_path()
         self.approval_bridge = ApprovalBridge(
             allowed_users=self.allowed_users,
-            approval_timeout=APPROVAL_TIMEOUT,
+            approval_timeout=self.approval_timeout,
             audit_log_path=self.audit_log_path,
+            require_file_approval=self.require_file_approval,
         )
         self._prewarm_tasks: dict[int, asyncio.Task[None]] = {}
         self._prewarm_sem: asyncio.Semaphore = asyncio.Semaphore(3)
@@ -872,6 +779,17 @@ class AgyTelegramBot(
 
             try:
                 await self.send_final_reply(update, status_msg_box[0], final_text)
+            except PartialReplyDeliveryError as exc:
+                logger.error(
+                    "Partial final reply delivery for chat=%s (%s); buffering remaining chunks only.",
+                    chat_id,
+                    exc,
+                )
+                self._record_undelivered_reply(
+                    chat_id,
+                    f"{_PARTIAL_REDELIVERY_HEADER}{exc.remaining_text}",
+                    bot=context.bot,
+                )
             except TelegramError as exc:
                 logger.error(
                     "Failed to deliver final reply for chat=%s after completed turn: %s; buffering for redelivery.",
@@ -936,121 +854,6 @@ class AgyTelegramBot(
             typing_task.cancel()
             _ = was_cancelled
 
-    # ---------------- Undelivered Final Reply Recovery ----------------
-
-    async def _send_direct_md(self, bot: Any, chat_id: int, text: str) -> None:
-        """Send markdown text directly via bot.send_message with HTML->plain fallback."""
-        for chunk in split_markdown_chunks(text):
-            rendered = markdown_to_telegram_html(chunk)
-            if rendered and len(rendered) <= 4096:
-                try:
-                    await bot.send_message(
-                        chat_id=chat_id,
-                        text=rendered,
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                    )
-                    continue
-                except BadRequest:
-                    pass
-            await bot.send_message(
-                chat_id=chat_id,
-                text=chunk[:4090],
-                disable_web_page_preview=True,
-            )
-
-    async def _deliver_undelivered_for_chat(
-        self, chat_id: int, bot: Any | None = None
-    ) -> int:
-        """Attempt to deliver buffered final replies for chat_id without re-running agy."""
-        lock = self._redelivery_locks[chat_id]
-        async with lock:
-            q = self._undelivered_replies.get(chat_id)
-            if not q:
-                return 0
-            tg_bot = bot or (self._bot_app.bot if self._bot_app is not None else None)
-            if tg_bot is None or not callable(getattr(tg_bot, "send_message", None)):
-                return 0
-            delivered = 0
-            while q:
-                text = q.popleft()
-                payload = f"📬 **补发此前未送达的回复**\n\n{text}"
-                try:
-                    await self._send_direct_md(tg_bot, chat_id, payload)
-                except TelegramError as exc:
-                    if q.maxlen is None or len(q) < q.maxlen:
-                        q.appendleft(text)
-                    logger.debug(
-                        "Deferred redelivery still failing for chat=%s: %s", chat_id, exc
-                    )
-                    break
-                except BaseException:
-                    if q.maxlen is None or len(q) < q.maxlen:
-                        q.appendleft(text)
-                    raise
-                delivered += 1
-            if not q:
-                self._undelivered_replies.pop(chat_id, None)
-            return delivered
-
-    async def _flush_all_undelivered_replies(self) -> int:
-        total = 0
-        for chat_id in list(self._undelivered_replies.keys()):
-            total += await self._deliver_undelivered_for_chat(chat_id)
-        return total
-
-    def _schedule_redelivery(
-        self, chat_id: int, bot: Any | None = None, *, immediate: bool = False
-    ) -> None:
-        if self._shutting_down or not self._undelivered_replies.get(chat_id):
-            return
-        existing = self._redelivery_tasks.get(chat_id)
-        if existing and not existing.done():
-            if not immediate or self._redelivery_locks[chat_id].locked():
-                return
-            existing.cancel()
-
-        delays = (0.0, 5.0, 15.0, 30.0) if immediate else (5.0, 15.0, 30.0)
-
-        async def _retry_loop() -> None:
-            try:
-                for delay in delays:
-                    if delay > 0:
-                        await asyncio.sleep(delay)
-                    if self._shutting_down or not self._undelivered_replies.get(chat_id):
-                        return
-                    try:
-                        await self._deliver_undelivered_for_chat(chat_id, bot=bot)
-                    except Exception as exc:
-                        logger.warning(
-                            "Background redelivery error for chat=%s: %s", chat_id, exc
-                        )
-                        return
-                    if not self._undelivered_replies.get(chat_id):
-                        return
-            except asyncio.CancelledError:
-                return
-
-        try:
-            task = asyncio.create_task(_retry_loop())
-        except RuntimeError:
-            return
-        self._redelivery_tasks[chat_id] = task
-
-        def _cleanup(done_task: asyncio.Task[None]) -> None:
-            if self._redelivery_tasks.get(chat_id) is done_task:
-                self._redelivery_tasks.pop(chat_id, None)
-
-        task.add_done_callback(_cleanup)
-
-    def _record_undelivered_reply(
-        self, chat_id: int, text: str, bot: Any | None = None
-    ) -> None:
-        if not text:
-            return
-        self._undelivered_replies[chat_id].append(text)
-        self._schedule_redelivery(chat_id, bot=bot, immediate=False)
-
     # ---------------- Hot Restart & Application Lifecycle ----------------
 
     REQUIRED_CORE_MODULES: tuple[str, ...] = (
@@ -1065,6 +868,8 @@ class AgyTelegramBot(
         "diagnostics.py",
         "agy_tg.py",
         "services/__init__.py",
+        "services/redelivery.py",
+        "services/security_policy.py",
         "services/session_service.py",
         "telemetry/__init__.py",
         "telemetry/command_guard.py",
@@ -1133,6 +938,10 @@ class AgyTelegramBot(
                 parse_mode=ParseMode.HTML,
             )
             return
+
+        if self._undelivered_replies:
+            with suppress(asyncio.TimeoutError, Exception):
+                await asyncio.wait_for(self._flush_all_undelivered_replies(), timeout=3.0)
 
         msg = await update.effective_message.reply_text(
             self._build_restarting_card(),
@@ -1306,6 +1115,7 @@ class AgyTelegramBot(
         app.add_handler(CommandHandler("cd", self.cmd_cd))
         app.add_handler(CommandHandler("model", self.cmd_model))
         app.add_handler(CommandHandler("effort", self.cmd_effort))
+        app.add_handler(CommandHandler("agent", self.cmd_agent))
         app.add_handler(CommandHandler("mode", self.cmd_mode))
         app.add_handler(CommandHandler("sandbox", self.cmd_sandbox))
         app.add_handler(CommandHandler("verbose", self.cmd_verbose))
@@ -1315,6 +1125,7 @@ class AgyTelegramBot(
         app.add_handler(CallbackQueryHandler(self.on_settings_callback, pattern=r"^cfg:"))
         app.add_handler(CallbackQueryHandler(self.on_resume_callback, pattern=r"^resume:"))
         app.add_handler(CallbackQueryHandler(self.on_model_callback, pattern=r"^model:"))
+        app.add_handler(CallbackQueryHandler(self.on_agent_callback, pattern=r"^agent:"))
         app.add_handler(CallbackQueryHandler(self.on_usage_callback, pattern=r"^usage:"))
         app.add_handler(CallbackQueryHandler(self.on_memory_callback, pattern=r"^memory:"))
         app.add_handler(CallbackQueryHandler(self.on_context_callback, pattern=r"^context:"))
@@ -1340,31 +1151,7 @@ class AgyTelegramBot(
         app.run_polling(drop_pending_updates=True)
         if self._restart_requested:
             logger.info("Re-executing bot process via os.execv...")
-            os.environ["AGY_TG_HOT_RESTART"] = "1"
-            os.environ["AGY_TG_PREV_ALLOW_UNSAFE"] = (
-                "1" if self.allow_unsafe_mode else "0"
-            )
-            os.environ["AGY_TG_PREV_ALLOW_SANDBOX_OFF"] = (
-                "1" if self.allow_sandbox_off else "0"
-            )
-            os.environ["AGY_TG_PREV_ALLOWED_USERS"] = ",".join(
-                str(uid) for uid in sorted(self.allowed_users)
-            )
-            os.environ["AGY_TG_PREV_AGY_BIN"] = self.agy_bin
-            os.environ["AGY_TG_PREV_PATH"] = self._startup_path
-            os.environ["AGY_TG_PREV_REQUIRE_HOOK"] = (
-                "1" if self.require_approval_hook else "0"
-            )
-            os.environ["AGY_TG_PREV_REQUIRE_FILE_APPROVAL"] = (
-                "1" if self.require_file_approval else "0"
-            )
-            os.environ["AGY_TG_PREV_DENY_UNKNOWN_TOOLS"] = (
-                "1" if self.deny_unknown_tools else "0"
-            )
-            os.environ["AGY_TG_PREV_STRICT_ENV"] = "1" if self.strict_env else "0"
-            os.environ["AGY_TG_PREV_ALLOWED_WORKDIRS"] = ",".join(
-                str(p) for p in self.allowed_workdirs
-            )
+            export_hot_restart_env(self)
             sys.stdout.flush()
             sys.stderr.flush()
             os.execv(

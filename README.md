@@ -1,6 +1,6 @@
 # Antigravity (`agy`) Telegram 双向控制机器人
 
-> **v1.4.0** · 把官方 Google Antigravity CLI（`agy`）的完整终端体验搬进个人 Telegram 对话框。
+> **v1.4.1** · 把官方 Google Antigravity CLI（`agy`）的完整终端体验搬进个人 Telegram 对话框。
 
 通过 Telegram 远程与本机官方 Antigravity CLI（`agy`）进行常驻多轮对话，支持一键切换模型与推理强度、实时查看上下文占用与账号剩余额度、`/compact` 保留记忆压缩、Markdown 代码块一键复制、以及终端命令 Telegram 按钮授权。
 
@@ -48,6 +48,8 @@ vim .env
 - `ALLOWED_WORKDIRS`：允许 `/cd` 与会话运行的工作目录白名单（逗号分隔，留空不限制）
 - `AGY_BIN`：`agy` 可执行文件路径（留空自动查找）
 - `AGY_MODELS`：自定义 `/model` 按钮列表（留空则自动执行 `agy models` 获取）
+- `AGY_AGENT`：默认自定义 Agent 名称（留空使用 `agy` 默认 Agent，运行时可用 `/agent` 切换）
+- `APPROVAL_TIMEOUT_SECONDS`：Telegram 审批按钮等待超时秒数（范围 `30~600`，留空默认 `120`；调大后请重跑 `approval_hook.py --install`）
 - `ALLOW_SANDBOX_OFF`：是否允许在 Telegram 内关闭终端沙箱（默认 `false` 锁定；设为 `true` 时关闭需二次确认）
 - `ALLOW_UNSAFE_MODE`：是否允许在 Telegram 内开启 `unsafe` 免确认模式（默认 `false` 锁定）
 - `AGY_REQUIRE_FILE_APPROVAL`：是否要求所有 `write_file`/`edit_file` 修改均经过审批（默认 `false` 仅拦受控敏感路径）
@@ -67,7 +69,7 @@ vim .env
 .venv/bin/python approval_hook.py --install ~/.gemini/config/hooks.json
 ```
 
-> 说明：官方 `agy` 钩子注册在 `~/.gemini/config/hooks.json` 以在 `/cd` 切换任意目录时生效。钩子采用统一 fail-closed 的 `"matcher": "*"` 全工具覆盖：纯只读内置工具与普通业务文件修改免弹窗放行，终端命令、`manage_task(send_input/kill)`、`schedule`、`run_workflow`、外部 MCP/未知工具以及受控敏感路径（`~/.gemini/`、`~/.ssh/`、Shell 启动脚本、凭据配置、Bot 运行代码与启动器）均统一纳管审批；在 SSH 终端直用 `agy` 时自动走终端原生 `"ask"` 确认。
+> 说明：官方 `agy` 钩子注册在 `~/.gemini/config/hooks.json` 以在 `/cd` 切换任意目录时生效。钩子采用统一 fail-closed 的 `"matcher": "*"` 全工具覆盖：在 `accept-edits` 模式下每条终端命令均走按钮审批；在 `auto` 且开启 `--sandbox` 模式下，沙箱内普通命令交还官方沙箱自动执行，而 `BypassSandbox`、后台/高风险与外部 MCP 工具、以及受控安全核心路径（`.env`、`hooks.json`、`approval_*`、`security_policy.py`、`~/.gemini/`、`~/.ssh/`、Shell 启动脚本与启动器）始终逐次确认；Bot 业务代码支持首次弹窗一键「本会话允许改业务代码」。在 SSH 终端直用 `agy` 时自动走终端原生 `"ask"` 确认。
 
 ### 5. 注册 systemd 开机自启服务（自动初始化钩子与记忆模板）
 
@@ -99,7 +101,8 @@ agy-tg audit -n 20      # 查看最近命令/受控文件审批审计记录（�
 | `/plan` / `/goal` / `/grill-me` / `/boost` 等 | 未被 Bot 占用的官方斜杠指令自动透传给 `agy` 原生执行 |
 | `/usage` | 查看账号剩余额度、AI Credits 余额与重置时间 |
 | `/model [模型名\|default]` | 两步式选择：先选模型系列，再选推理强度（也支持手动指定） |
-| `/effort [low\|medium\|high\|xhigh\|max\|default]` | 直接切换当前模型的推理强度 |
+| `/effort [low\|medium\|high\|xhigh\|max\|none\|default]` | 直接切换当前模型的推理强度（适配 `agy 1.6.4` 全档位） |
+| `/agent [名称\|default]` | 查看本机可用 Agent 并切换当前会话的 `--agent` 角色 |
 | `/mode [auto\|accept-edits\|plan]` | 打开权限与运行开关面板，或手动切换权限模式（`unsafe` 默认在服务端锁定） |
 | `/sandbox [on\|off]` | 开关 `--sandbox` 终端沙箱 |
 | `/verbose [on\|off]` | 开关工具调用进度显示与回复末尾上下文/耗时尾注 |
@@ -121,7 +124,7 @@ agy-tg audit -n 20      # 查看最近命令/受控文件审批审计记录（�
 
 - `bot.py`：核心配置装配、轮次执行主循环、热重启与路由注册
 - `handlers/`：`commands.py`（斜杠命令与面板回调）、`messaging.py`（消息安全收发、排队、引用与媒体组聚合）
-- `services/`：`session_service.py`（常驻会话生命周期、预热、空闲休眠与 `agy` 子命令遥测）
+- `services/`：`session_service.py`（常驻会话生命周期、预热、空闲休眠与 `agy` 子命令遥测）、`redelivery.py`（分段防重复补发与限流重试）、`security_policy.py`（声明式安全策略与热重启冻结）
 - `telemetry/`：`command_guard.py`（严格只读命令白名单与 `PATH` 校验）、`cli_parsers.py`（`agy` CLI 输出解析与格式化）、`session_reader.py`（本地上下文、历史会话与记忆/技能读取），`agy_telemetry.py` 保留兼容导出门面
 - `ui/`：`cards.py`（Telegram HTML 仪表盘、模型/强度选择器、权限与历史会话卡片构建）
 - `approval_bridge.py` & `audit_log.py`：本机回环审批 HTTP 服务（`127.0.0.1:0`）、会话放行、按钮授权回调与 `0600` JSONL 审批审计日志
@@ -130,7 +133,7 @@ agy-tg audit -n 20      # 查看最近命令/受控文件审批审计记录（�
 - `stream_parser.py`：`agy --output-format stream-json` 事件流解析
 - `tg_markdown.py`：Markdown → 结构化 Telegram HTML 转换与短代码块不腰斩安全分段
 - `approval_hook.py` & `hooks.json`：Antigravity `PreToolUse` 命令与受控文件授权钩子
-- `tests/` & `conftest.py`：隔离运行时文件的模块化单元测试套件（108 项）
+- `tests/` & `conftest.py`：隔离运行时文件的模块化单元测试套件（131 项）
 - `templates/`：跨机开箱可用的脱敏长期记忆（`rules/memory.md`）与按需技能模板（`skills/*/SKILL.md`）
 
 ## 安全与合规说明

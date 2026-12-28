@@ -25,6 +25,7 @@ from .cli_parsers import (
     format_tokens,
     group_models_by_family,
     has_explicit_effort_suffix,
+    parse_agy_agents_output,
     parse_agy_credits_output,
     parse_agy_models_output,
     parse_env_models,
@@ -40,6 +41,7 @@ from .command_guard import (
     _is_trusted_resolved_target,
     _resolve_trusted_command_path,
     approval_command_key,
+    explain_command_approval_reason,
 )
 from .session_reader import (
     AGY_BRAIN_DIR,
@@ -108,6 +110,7 @@ __all__ = [
     "_split_yaml_frontmatter",
     "approval_command_key",
     "estimate_context_window",
+    "explain_command_approval_reason",
     "format_agy_usage_output",
     "format_context_report",
     "format_credits_value",
@@ -119,6 +122,7 @@ __all__ = [
     "group_models_by_family",
     "has_explicit_effort_suffix",
     "list_recent_sessions",
+    "parse_agy_agents_output",
     "parse_agy_credits_output",
     "parse_agy_models_output",
     "parse_env_models",

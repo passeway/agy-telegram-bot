@@ -38,8 +38,30 @@ PROTECTED_BOT_FILENAMES = frozenset(
         ".restart_notify.json",
     }
 )
+CRITICAL_BOT_FILENAMES = frozenset(
+    {
+        "approval_hook.py",
+        "approval_bridge.py",
+        "audit_log.py",
+        "install-service.sh",
+        "state.json",
+        "state.tmp",
+        "state.json.lock",
+        "approval_audit.jsonl",
+        "approval_audit.jsonl.1",
+        "approval_audit.jsonl.lock",
+        ".restart_notify.json",
+    }
+)
+CRITICAL_BOT_REL_FILES: tuple[tuple[str, ...], ...] = (
+    ("services", "security_policy.py"),
+    ("telemetry", "command_guard.py"),
+)
 PROTECTED_BOT_SUFFIXES = frozenset(
     {".py", ".pyw", ".pyc", ".pyo", ".pyd", ".so", ".pth", ".sh"}
+)
+CRITICAL_BOT_SUFFIXES = frozenset(
+    {".pyc", ".pyo", ".pyd", ".so", ".pth", ".sh"}
 )
 SAFE_READONLY_TOOLS = frozenset(
     {
@@ -105,6 +127,9 @@ _SYSTEM_SENSITIVE_PATHS: tuple[str, ...] = (
 )
 _AUDIT_DISABLE_VALUES = frozenset({"off", "none", "false", "0"})
 _TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+DEFAULT_APPROVAL_TIMEOUT = 120
+MIN_APPROVAL_TIMEOUT = 30
+MAX_APPROVAL_TIMEOUT = 600
 _HOOK_CALL_RE = re.compile(
     r"""(?:\bexec\s+|then\s+)(?P<py>'[^']+'|"[^"]+"|[^\s;]+)\s+(?P<script>'[^']+'|"[^"]+"|[^\s;]+)"""
 )
@@ -116,6 +141,45 @@ def _env_flag_enabled(*keys: str) -> bool:
         if val is not None and val.strip().lower() in _TRUE_ENV_VALUES:
             return True
     return False
+
+
+def _is_truthy_arg(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in _TRUE_ENV_VALUES
+    return False
+
+
+def resolve_approval_timeout(
+    raw_value: str | int | float | None = None,
+    *,
+    app_dir: Path | None = None,
+    env_file: Path | None = None,
+    default: int = DEFAULT_APPROVAL_TIMEOUT,
+) -> int:
+    """Resolve approval timeout seconds (30..600, default 120) from a single shared source."""
+    candidate: str | int | float | None = raw_value
+    if candidate is None:
+        for env_key in ("AGY_TG_APPROVAL_TIMEOUT", "APPROVAL_TIMEOUT_SECONDS"):
+            env_val = os.environ.get(env_key)
+            if env_val is not None and env_val.strip():
+                candidate = env_val
+                break
+    if candidate is None:
+        target_env = env_file if env_file is not None else ((app_dir or BOT_APP_DIR) / ".env")
+        file_val = _read_env_value_from_file(target_env, "APPROVAL_TIMEOUT_SECONDS")
+        if file_val is not None and file_val.strip():
+            candidate = file_val
+    if candidate is None:
+        return default
+    try:
+        parsed = int(float(str(candidate).strip()))
+    except (TypeError, ValueError):
+        return default
+    return max(MIN_APPROVAL_TIMEOUT, min(MAX_APPROVAL_TIMEOUT, parsed))
 
 
 def is_safe_readonly_tool(tool_name: str, tool_args: dict[str, Any]) -> bool:
@@ -305,17 +369,22 @@ def extract_file_target_path(tool_args: dict[str, Any]) -> str:
     return ""
 
 
-def is_protected_file_target(
+def classify_protected_file_target(
     tool_args: dict[str, Any],
     cwd: str,
     app_dir: Path | None = None,
     home_dir: Path | None = None,
-) -> bool:
-    """Return True if a write_file/edit_file call targets a security-critical config, runtime, or launcher file."""
+) -> str:
+    """Classify a write_file/edit_file target as 'critical', 'bot_code', or 'none'.
+
+    - 'critical': credentials, hooks, security core, launchers, system files, or unresolvable paths (per-call only).
+    - 'bot_code': ordinary bot application source files under app_dir (eligible for session allowlist).
+    - 'none': regular non-protected project files.
+    """
     raw_path = extract_file_target_path(tool_args)
     if not raw_path:
-        # Fail-closed: if a write/edit tool payload omits or renames its path field, require approval.
-        return True
+        # Fail-closed: if a write/edit tool payload omits or renames its path field, require single-use approval.
+        return "critical"
 
     base_cwd = Path(cwd) if cwd else Path.cwd()
     candidate = Path(raw_path).expanduser()
@@ -326,7 +395,7 @@ def is_protected_file_target(
     try:
         resolved = candidate.resolve()
     except OSError:
-        return True
+        return "critical"
 
     target_paths = (lexical, resolved)
 
@@ -341,57 +410,98 @@ def is_protected_file_target(
 
     raw_app_dir = app_dir if app_dir is not None else BOT_APP_DIR
     app_dir_variants = _path_variants(raw_app_dir)
-    protected_subdirs: list[Path] = []
+    critical_subdirs: list[Path] = []
+    bot_code_subdirs: list[Path] = []
+    critical_rel_files: set[Path] = set()
     for base_dir in app_dir_variants:
-        for subdir_name in (
-            ".venv",
-            ".git",
-            "__pycache__",
-            "handlers",
-            "services",
-            "telemetry",
-            "ui",
-        ):
-            protected_subdirs.append(base_dir / subdir_name)
+        for subdir_name in (".venv", ".git", "__pycache__"):
+            critical_subdirs.append(base_dir / subdir_name)
+        for subdir_name in ("handlers", "services", "telemetry", "ui"):
+            bot_code_subdirs.append(base_dir / subdir_name)
+        for rel_parts in CRITICAL_BOT_REL_FILES:
+            critical_rel_files.update(_path_variants(base_dir.joinpath(*rel_parts)))
 
     protected_audit_paths = _resolve_protected_audit_paths(raw_app_dir.resolve())
     launcher_dirs, launcher_files = _resolve_protected_launcher_paths(
         raw_app_dir.resolve(), home_dir=home
     )
 
+    # First pass: ANY lexical or resolved match against a critical path ALWAYS wins (blocks symlink downgrade).
     for target in target_paths:
         fname = target.name
         if fname == ".env" or (fname.startswith(".env.") and fname != ".env.example"):
-            return True
+            return "critical"
         if fname == "hooks.json" or fname.endswith(".service"):
-            return True
+            return "critical"
         if any(_is_same_or_under(target, sdir) for sdir in sensitive_dirs):
-            return True
+            return "critical"
         if target.parent in home_variants and fname in _HOME_SENSITIVE_FILES:
-            return True
-        if any(_is_same_or_under(target, sdir) for sdir in protected_subdirs):
-            return True
+            return "critical"
+        if any(_is_same_or_under(target, sdir) for sdir in critical_subdirs):
+            return "critical"
+        if target in critical_rel_files:
+            return "critical"
         if target in protected_audit_paths:
-            return True
+            return "critical"
         if target in launcher_files or any(
             _is_same_or_under(target, ldir) for ldir in launcher_dirs
         ):
-            return True
+            return "critical"
+        if target.parent in app_dir_variants:
+            if (
+                fname in CRITICAL_BOT_FILENAMES
+                or fname.startswith("approval_audit.jsonl")
+                or target.suffix.lower() in CRITICAL_BOT_SUFFIXES
+            ):
+                return "critical"
+
+    # Second pass: non-critical bot application source files under app_dir.
+    for target in target_paths:
+        fname = target.name
+        if any(_is_same_or_under(target, sdir) for sdir in bot_code_subdirs):
+            if target.suffix.lower() in CRITICAL_BOT_SUFFIXES:
+                return "critical"
+            return "bot_code"
         if target.parent in app_dir_variants:
             if (
                 fname in PROTECTED_BOT_FILENAMES
-                or fname.startswith("approval_audit.jsonl")
                 or target.suffix.lower() in PROTECTED_BOT_SUFFIXES
             ):
-                return True
+                return "bot_code"
 
-    return False
+    return "none"
 
 
-def build_hook_entry(python_bin: str | Path, hook_script: str | Path) -> dict[str, Any]:
+def is_protected_file_target(
+    tool_args: dict[str, Any],
+    cwd: str,
+    app_dir: Path | None = None,
+    home_dir: Path | None = None,
+) -> bool:
+    """Return True if a write_file/edit_file call targets a security-critical config, runtime, or launcher file."""
+    return (
+        classify_protected_file_target(
+            tool_args, cwd, app_dir=app_dir, home_dir=home_dir
+        )
+        != "none"
+    )
+
+
+def build_hook_entry(
+    python_bin: str | Path,
+    hook_script: str | Path,
+    *,
+    hook_timeout: int | None = None,
+) -> dict[str, Any]:
     """Build a fail-closed wildcard (`*`) `telegram-approval` hook block for `~/.gemini/config/hooks.json`."""
     py_q = _shell_single_quote(str(python_bin))
     script_q = _shell_single_quote(str(hook_script))
+    if hook_timeout is None:
+        script_dir = Path(hook_script).expanduser().parent
+        approval_t = resolve_approval_timeout(app_dir=script_dir)
+        effective_timeout = max(130, approval_t + 15)
+    else:
+        effective_timeout = max(35, int(hook_timeout))
     invoke_fail_closed = (
         f"if [ -x {py_q} ] && [ -f {script_q} ]; then "
         f"{py_q} {script_q} || printf '{{\"decision\":\"deny\",\"reason\":\"Approval hook execution failed.\"}}\\n'; "
@@ -410,7 +520,7 @@ def build_hook_entry(python_bin: str | Path, hook_script: str | Path) -> dict[st
                     {
                         "type": "command",
                         "command": all_tools_cmd,
-                        "timeout": 130,
+                        "timeout": effective_timeout,
                     }
                 ],
             }
@@ -422,6 +532,8 @@ def merge_hooks_json(
     hooks_path: Path,
     python_bin: Path | None = None,
     hook_script: Path | None = None,
+    *,
+    hook_timeout: int | None = None,
 ) -> None:
     """Create or non-destructively merge `telegram-approval` into a `hooks.json` file."""
     py = python_bin if python_bin is not None else Path(sys.executable)
@@ -435,7 +547,9 @@ def merge_hooks_json(
                 raise ValueError(f"{hooks_path} top-level JSON must be an object")
             existing = loaded
 
-    existing["telegram-approval"] = build_hook_entry(py, script)
+    existing["telegram-approval"] = build_hook_entry(
+        py, script, hook_timeout=hook_timeout
+    )
     hooks_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp_path = hooks_path.with_suffix(".json.tmp")
     tmp_path.write_text(
@@ -479,7 +593,11 @@ def _validate_hook_command_paths(cmd: str) -> tuple[bool, str]:
     return True, ""
 
 
-def inspect_hook_health(hooks_path: Path | None = None) -> tuple[bool, str]:
+def inspect_hook_health(
+    hooks_path: Path | None = None,
+    *,
+    required_timeout: int | None = None,
+) -> tuple[bool, str]:
     """Read-only check verifying `telegram-approval` is installed, complete, and executable."""
     target = (
         hooks_path
@@ -504,6 +622,7 @@ def inspect_hook_health(hooks_path: Path | None = None) -> tuple[bool, str]:
         return False, "telegram-approval 缺少 PreToolUse 规则"
 
     has_wildcard_rule = False
+    wildcard_timeout: int | None = None
     path_errors: list[str] = []
 
     for entry in pre_list:
@@ -511,7 +630,8 @@ def inspect_hook_health(hooks_path: Path | None = None) -> tuple[bool, str]:
             continue
         matcher = str(entry.get("matcher") or "").strip()
         hooks = entry.get("hooks") if isinstance(entry.get("hooks"), list) else []
-        cmd = str(hooks[0].get("command") or "") if (hooks and isinstance(hooks[0], dict)) else ""
+        first_hook = hooks[0] if (hooks and isinstance(hooks[0], dict)) else {}
+        cmd = str(first_hook.get("command") or "")
         if "approval_hook.py" not in cmd:
             continue
 
@@ -520,6 +640,9 @@ def inspect_hook_health(hooks_path: Path | None = None) -> tuple[bool, str]:
             path_errors.append(f"{matcher or '*'} 规则异常: {err}")
         elif matcher == "*":
             has_wildcard_rule = True
+            raw_t = first_hook.get("timeout")
+            if isinstance(raw_t, (int, float)):
+                wildcard_timeout = int(raw_t)
 
     if path_errors:
         return False, "；".join(path_errors)
@@ -527,6 +650,14 @@ def inspect_hook_health(hooks_path: Path | None = None) -> tuple[bool, str]:
         return (
             False,
             "钩子规则未覆盖全部工具（缺少 * 匹配），请运行 approval_hook.py --install 升级",
+        )
+    req_t = required_timeout
+    if req_t is None and os.environ.get("APPROVAL_TIMEOUT_SECONDS", "").strip():
+        req_t = resolve_approval_timeout(os.environ.get("APPROVAL_TIMEOUT_SECONDS"))
+    if req_t is not None and wildcard_timeout is not None and wildcard_timeout < (req_t + 5):
+        return (
+            False,
+            f"钩子超时 ({wildcard_timeout}s) 小于审批超时 ({req_t}s)，请运行 approval_hook.py --install 同步",
         )
     return True, "正常"
 
@@ -539,6 +670,7 @@ def _post_approval(
     tool_args: dict[str, Any],
     cwd: str,
     conversation_id: str,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     """Send approval request to the bot's local loopback callback server (stdlib-only)."""
     body = json.dumps(
@@ -562,9 +694,14 @@ def _post_approval(
             "Authorization": f"Bearer {approval_token}",
         },
     )
+    http_timeout = (
+        max(10.0, float(timeout))
+        if timeout is not None
+        else float(resolve_approval_timeout(app_dir=BOT_APP_DIR) + 5)
+    )
     # Bypass HTTP_PROXY/HTTPS_PROXY when talking to 127.0.0.1
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=125.0) as resp:
+    with opener.open(req, timeout=http_timeout) as resp:
         raw_resp = resp.read().decode("utf-8", errors="replace")
 
     parsed = json.loads(raw_resp)
@@ -611,6 +748,20 @@ def main() -> int:
     if is_safe_readonly_tool(tool_name, tool_args):
         emit({"decision": "allow"})
         return 0
+
+    # In official-aligned `auto` + `--sandbox` mode, delegate sandboxed `run_command` to agy's native
+    # auto/sandbox engine while continuing to gate BypassSandbox, sensitive files, and high-risk/MCP tools.
+    tg_mode = os.environ.get("AGY_TG_MODE", "").strip().lower()
+    tg_sandbox = os.environ.get("AGY_TG_SANDBOX", "").strip() == "1"
+    if tool_name == "run_command" and tg_mode == "auto" and tg_sandbox:
+        bypass_sandbox = _is_truthy_arg(
+            tool_args.get("BypassSandbox")
+            if "BypassSandbox" in tool_args
+            else tool_args.get("bypassSandbox")
+        )
+        if not bypass_sandbox:
+            emit({"decision": "allow"})
+            return 0
 
     require_all_file_approval = _env_flag_enabled(
         "AGY_TG_REQUIRE_FILE_APPROVAL", "AGY_REQUIRE_FILE_APPROVAL"

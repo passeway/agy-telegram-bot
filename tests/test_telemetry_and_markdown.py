@@ -769,56 +769,45 @@ class TestBotHelpers(unittest.TestCase):
         hooks_path = Path(__file__).resolve().parent.parent / "hooks.json"
         data = json.loads(hooks_path.read_text(encoding="utf-8"))
         pre_rules = data["telegram-approval"]["PreToolUse"]
-        self.assertEqual(len(pre_rules), 2)
-        self.assertEqual(pre_rules[0]["matcher"], "run_command")
-        self.assertEqual(pre_rules[1]["matcher"], "write_file|edit_file")
-        run_cmd = pre_rules[0]["hooks"][0]["command"]
-        edit_cmd = pre_rules[1]["hooks"][0]["command"]
-        self.assertIn("AGY_TG_APPROVAL_URL", run_cmd)
-        self.assertIn('"decision":"deny"', run_cmd)
-        self.assertIn('"decision":"deny"', edit_cmd)
+        self.assertEqual(len(pre_rules), 1)
+        self.assertEqual(pre_rules[0]["matcher"], "*")
+        all_cmd = pre_rules[0]["hooks"][0]["command"]
+        self.assertIn("AGY_TG_SKIP_PERMS", all_cmd)
+        self.assertIn('"decision":"deny"', all_cmd)
 
-        # Outside bot (no AGY_TG_APPROVAL_URL): run_command returns "ask", while
-        # write_file|edit_file with missing placeholder python MUST fail-closed with "deny".
         clean_env = {
             k: v
             for k, v in os.environ.items()
             if not k.startswith("AGY_TG_")
         }
-        proc_run = subprocess.run(
-            ["/bin/sh", "-c", run_cmd],
+        # AGY_TG_SKIP_PERMS=1 short-circuits with "allow" in shell without spawning Python
+        skip_env = dict(clean_env, AGY_TG_SKIP_PERMS="1")
+        proc_skip = subprocess.run(
+            ["/bin/sh", "-c", all_cmd],
             input="{}",
             capture_output=True,
             text=True,
-            env=clean_env,
+            env=skip_env,
             timeout=5,
         )
-        self.assertEqual(proc_run.returncode, 0)
-        self.assertEqual(json.loads(proc_run.stdout.strip()), {"decision": "ask"})
+        self.assertEqual(proc_skip.returncode, 0)
+        self.assertEqual(json.loads(proc_skip.stdout.strip()), {"decision": "allow"})
 
-        proc_edit = subprocess.run(
-            ["/bin/sh", "-c", edit_cmd],
-            input="{}",
-            capture_output=True,
-            text=True,
-            env=clean_env,
-            timeout=5,
-        )
-        self.assertEqual(proc_edit.returncode, 0)
-        self.assertEqual(json.loads(proc_edit.stdout.strip())["decision"], "deny")
-
-        # Inside bot (AGY_TG_APPROVAL_URL set) with missing placeholder python: run_command MUST also fail-closed
-        tg_env = dict(clean_env, AGY_TG_APPROVAL_URL="http://127.0.0.1:1/approve")
-        proc_run_tg = subprocess.run(
-            ["/bin/sh", "-c", run_cmd],
-            input="{}",
-            capture_output=True,
-            text=True,
-            env=tg_env,
-            timeout=5,
-        )
-        self.assertEqual(proc_run_tg.returncode, 0)
-        self.assertEqual(json.loads(proc_run_tg.stdout.strip())["decision"], "deny")
+        # Missing placeholder python MUST fail-closed with "deny" (both outside and inside bot env)
+        for env_case in (
+            clean_env,
+            dict(clean_env, AGY_TG_APPROVAL_URL="http://127.0.0.1:1/approve"),
+        ):
+            proc_deny = subprocess.run(
+                ["/bin/sh", "-c", all_cmd],
+                input="{}",
+                capture_output=True,
+                text=True,
+                env=env_case,
+                timeout=5,
+            )
+            self.assertEqual(proc_deny.returncode, 0)
+            self.assertEqual(json.loads(proc_deny.stdout.strip())["decision"], "deny")
 
         # Mode gate: only accept-edits / auto without skip_permissions enable approval.
         self.assertTrue(

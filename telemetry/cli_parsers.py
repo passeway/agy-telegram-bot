@@ -61,6 +61,7 @@ _LABEL_TIER_SUFFIX_RE = re.compile(
 
 EFFORT_TIER_META: dict[str, tuple[int, str, str]] = {
     "standard": (0, "标准", "标准"),
+    "none": (0, "None", "None · 关闭思考"),
     "minimal": (1, "Minimal", "Minimal · 极简"),
     "low": (2, "Low", "Low · 轻量"),
     "med": (3, "Medium", "Medium · 均衡"),
@@ -77,7 +78,9 @@ EFFORT_FLAG_OPTIONS: tuple[tuple[str, str, str], ...] = (
     ("low", "Low", "Low · 轻量"),
     ("medium", "Medium", "Medium · 均衡"),
     ("high", "High", "High · 高推理"),
+    ("xhigh", "XHigh", "XHigh · 极限"),
     ("max", "Max", "Max · 满血"),
+    ("none", "None", "None · 关闭思考"),
 )
 
 
@@ -91,6 +94,7 @@ class ChatConfig:
     sandbox: bool = True
     skip_permissions: bool = False
     verbose: bool = False
+    agent: str = ""
 
 
 @dataclass
@@ -621,3 +625,84 @@ def group_models_by_family(models: list[tuple[str, str]]) -> list[ModelFamily]:
             fam.uses_effort_flag = True
         result.append(fam)
     return result
+
+
+_AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$")
+_AGENT_HEADER_WORDS = frozenset(
+    {"agent", "agents", "name", "id", "description", "source", "scope", "status", "available"}
+)
+
+
+def parse_agy_agents_output(raw: str) -> list[tuple[str, str]]:
+    """Parse `(name, description)` pairs from `agy agents` (JSON or text/table output)."""
+    cleaned = ANSI_ESCAPE_RE.sub("", raw or "").strip()
+    if not cleaned:
+        return []
+
+    results: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(name: str, desc: str) -> None:
+        n = name.strip("`()[]'\",:")
+        if not n or n.lower() in _AGENT_HEADER_WORDS or not _AGENT_NAME_RE.fullmatch(n):
+            return
+        if n not in seen:
+            seen.add(n)
+            results.append((n, desc.strip()))
+
+    if cleaned.startswith(("[", "{")):
+        try:
+            payload = json.loads(cleaned)
+        except json.JSONDecodeError:
+            payload = None
+        if payload is not None:
+            items: Any = payload
+            if isinstance(payload, dict):
+                for key in ("agents", "items", "data"):
+                    if isinstance(payload.get(key), list):
+                        items = payload[key]
+                        break
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, str):
+                        _add(item, "")
+                    elif isinstance(item, dict):
+                        name = item.get("name") or item.get("id") or item.get("slug")
+                        desc = (
+                            item.get("description")
+                            or item.get("summary")
+                            or item.get("role")
+                            or ""
+                        )
+                        if isinstance(name, str):
+                            _add(name, str(desc))
+                if results:
+                    return results
+
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line or all(ch in "-=_─━═+|:\t " for ch in line):
+            continue
+        low = line.lower()
+        if low.startswith(("no agents", "available agents", "total ")):
+            continue
+        line = re.sub(r"^(?:[*•✓✔→>]+|-\s+)\s*", "", line).strip()
+        if not line:
+            continue
+        if "|" in line:
+            cols = [c.strip() for c in line.strip("|").split("|") if c.strip()]
+        else:
+            cols = [c.strip() for c in re.split(r"\s{2,}|\t+", line) if c.strip()]
+        if not cols:
+            continue
+        first = cols[0].rstrip(":")
+        if first.lower() in _AGENT_HEADER_WORDS:
+            continue
+        if len(cols) >= 2 and _AGENT_NAME_RE.fullmatch(first):
+            _add(first, " · ".join(cols[1:])[:120])
+            continue
+        m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._:/-]{0,63})(?:\s*[-—–:]\s*(.+))?$", line)
+        if m:
+            _add(m.group(1), (m.group(2) or "")[:120])
+
+    return results

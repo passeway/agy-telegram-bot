@@ -2,6 +2,19 @@
 
 All notable changes to `agy-telegram-bot` are documented in this file.
 
+## [v1.4.1] - 2026-12-28
+
+### `agy 1.6.4` 适配与审批体验升级
+- **审批卡片拦截原因与可配置超时**：新增 `APPROVAL_TIMEOUT_SECONDS`（范围 `30~600`，留空默认 `120`，`approval_hook.py --install` 自动同步 `hooks.json` 超时并在 `agy-tg doctor` / `/status` 校验匹配）；审批卡片统一展示简明拦截原因（受控敏感路径、含 Shell 管道/连接符、`BypassSandbox`、内置高风险或外部 MCP 工具）。
+- **对齐官方 `auto` 体验与 Bot 业务代码本会话放行**：在 `auto` 且开启 `--sandbox` 模式下，沙箱内 `run_command` 交还官方 `auto + sandbox` 自动执行（出沙箱 `BypassSandbox`、关闭沙箱、高风险/MCP 工具与敏感路径仍强制审批）；受控文件细分为安全核心/凭据（`critical`，始终单次确认，含软链防降级）与 Bot 业务代码（`bot_code`，首次修改可点「✅ 本会话允许改业务代码」一次放行）。
+- **推理强度与自定义 Agent 适配**：`/model` 与 `/effort` 按钮补齐 `xhigh`（极限）与 `none`（关闭思考）对称档位；新增 `/agent [名称|default]` 与 `AGY_AGENT` 配置，支持解析 `agy agents`、内联按钮切换并透传 `--agent`（附参数注入校验）。
+- **模板与权限同步**：同步仓库参考模板 `hooks.json` 至 `v1.4` 统一 `"matcher": "*"` fail-closed 契约；收紧 `tests/` 目录权限至 `750` 并在 `install-service.sh` 纳入 `go-w` 保护。
+
+### 架构精简与补发可靠性修复
+- **分段防重复补发与限流恢复**：将未送达回复补发抽离至 `services/redelivery.py`（`RedeliveryMixin`），为 `_send_direct_md` 增加 `RetryAfter`（兼容 `timedelta`）重试，并引入 `PartialReplyDeliveryError` 仅将剩余未发出的分段重新入队，杜绝长消息中途失败导致前段重复发送；`/restart` 前自动尝试快速冲洗未送达缓冲。
+- **声明式热重启安全冻结**：抽离 `services/security_policy.py`，将全部 10 项热重启防降级/防提权规则收敛为单一声明式配置表，显著精简 `bot.py` 并降低遗漏风险。
+- 自动化单元测试扩充至 **131 项**。
+
 ## [v1.4.0] - 2026-12-08
 
 ### 安全基线加固（方案 A+）

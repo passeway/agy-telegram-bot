@@ -1,0 +1,672 @@
+"""Unit tests for v1.4.1 upgrades: hooks/timeout sync, approval reasons, xhigh/none effort, /agent, chunked redelivery, and declarative freeze."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from telegram.error import RetryAfter, TelegramError
+
+import agy_tg
+import bot as bot_mod
+from agy_telemetry import (
+    EFFORT_FLAG_OPTIONS,
+    EFFORT_TIER_META,
+    ChatConfig,
+    explain_command_approval_reason,
+    parse_agy_agents_output,
+)
+from approval_bridge import ApprovalBridge, BOT_CODE_SESSION_ALLOW_KEY
+from approval_hook import (
+    build_hook_entry,
+    classify_protected_file_target,
+    inspect_hook_health,
+    merge_hooks_json,
+    resolve_approval_timeout,
+)
+from bot import AgyTelegramBot
+from diagnostics import check_hooks
+from services import (
+    PartialReplyDeliveryError,
+    export_hot_restart_env,
+    pop_hot_restart_prev_state,
+    resolve_security_policy,
+)
+from session_runtime import BotStateStore, is_valid_agent_spec
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class TestV141Upgrades(unittest.TestCase):
+    def setUp(self) -> None:
+        self._iso_tmp = tempfile.TemporaryDirectory()
+        iso_dir = Path(self._iso_tmp.name)
+        self._orig_state_file = bot_mod.STATE_FILE
+        self._orig_audit_file = bot_mod.AUDIT_LOG_FILE
+        self._orig_restart_marker = bot_mod.RESTART_MARKER
+        bot_mod.STATE_FILE = iso_dir / "state.json"
+        bot_mod.AUDIT_LOG_FILE = iso_dir / "approval_audit.jsonl"
+        bot_mod.RESTART_MARKER = iso_dir / ".restart_notify.json"
+        self._tracked_keys = (
+            "TELEGRAM_BOT_TOKEN",
+            "ALLOWED_USER_IDS",
+            "APPROVAL_TIMEOUT_SECONDS",
+            "AGY_TG_APPROVAL_TIMEOUT",
+            "AGY_AGENT",
+            "AGY_TG_HOT_RESTART",
+            "AGY_TG_PREV_PATH",
+            "AGY_TG_PREV_ALLOWED_USERS",
+            "AGY_TG_PREV_AGY_BIN",
+            "AGY_TG_PREV_ALLOWED_WORKDIRS",
+            "AGY_TG_PREV_ALLOW_UNSAFE",
+            "AGY_TG_PREV_ALLOW_SANDBOX_OFF",
+            "AGY_TG_PREV_REQUIRE_HOOK",
+            "AGY_TG_PREV_REQUIRE_FILE_APPROVAL",
+            "AGY_TG_PREV_DENY_UNKNOWN_TOOLS",
+            "AGY_TG_PREV_STRICT_ENV",
+            "ALLOW_UNSAFE_MODE",
+            "ALLOW_SANDBOX_OFF",
+            "REQUIRE_APPROVAL_HOOK",
+            "AGY_REQUIRE_FILE_APPROVAL",
+            "AGY_DENY_UNKNOWN_TOOLS",
+            "AGY_STRICT_ENV",
+            "ALLOWED_WORKDIRS",
+        )
+        self._old_env = {k: os.environ.get(k) for k in self._tracked_keys}
+        for k in self._tracked_keys:
+            os.environ.pop(k, None)
+        os.environ["TELEGRAM_BOT_TOKEN"] = "123456:TESTTOKEN"
+        os.environ["ALLOWED_USER_IDS"] = "42"
+
+    def tearDown(self) -> None:
+        bot_mod.STATE_FILE = self._orig_state_file
+        bot_mod.AUDIT_LOG_FILE = self._orig_audit_file
+        bot_mod.RESTART_MARKER = self._orig_restart_marker
+        self._iso_tmp.cleanup()
+        for k, v in self._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_repo_hooks_template_matches_wildcard_v14_contract(self) -> None:
+        template_path = REPO_ROOT / "hooks.json"
+        data = json.loads(template_path.read_text(encoding="utf-8"))
+        tg = data["telegram-approval"]
+        self.assertTrue(tg["enabled"])
+        rules = tg["PreToolUse"]
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0]["matcher"], "*")
+        hook_cfg = rules[0]["hooks"][0]
+        self.assertIn('"decision":"deny"', hook_cfg["command"])
+        self.assertIn("approval_hook.py", hook_cfg["command"])
+        self.assertGreaterEqual(hook_cfg["timeout"], 130)
+
+    def test_approval_timeout_single_source_and_hook_timeout_mismatch_detection(self) -> None:
+        # 1. Blank .env.example key resolves to default 120
+        self.assertEqual(
+            resolve_approval_timeout(env_file=REPO_ROOT / ".env.example"), 120
+        )
+        # 2. Clamping and invalid fallback
+        self.assertEqual(resolve_approval_timeout("5"), 30)
+        self.assertEqual(resolve_approval_timeout("9999"), 600)
+        self.assertEqual(resolve_approval_timeout("not-a-num"), 120)
+        self.assertEqual(resolve_approval_timeout("300"), 300)
+
+        # 3. Hook install syncs timeout from .env and check_hooks flags mismatch if hooks.json lags behind
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            env_file = app_dir / ".env"
+            env_file.write_text("APPROVAL_TIMEOUT_SECONDS=300\n", encoding="utf-8")
+            fake_py = app_dir / "python3"
+            fake_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_py, 0o755)
+            fake_hook = app_dir / "approval_hook.py"
+            fake_hook.write_text("# hook\n", encoding="utf-8")
+            hooks_file = app_dir / "hooks.json"
+
+            # Stale 130s hook fails health check against 300s .env timeout
+            stale_entry = build_hook_entry(fake_py, fake_hook, hook_timeout=130)
+            hooks_file.write_text(
+                json.dumps({"telegram-approval": stale_entry}), encoding="utf-8"
+            )
+            ok_stale, detail_stale = inspect_hook_health(hooks_file, required_timeout=300)
+            self.assertFalse(ok_stale)
+            self.assertIn("小于审批超时", detail_stale)
+            res_diag = check_hooks(hooks_file, app_dir=app_dir, env_file=env_file)
+            self.assertEqual(res_diag.status, "warn")
+            self.assertIn("300s", res_diag.detail)
+
+            # Re-running merge_hooks_json syncs timeout to 315s -> healthy
+            merge_hooks_json(hooks_file, fake_py, fake_hook)
+            merged = json.loads(hooks_file.read_text(encoding="utf-8"))
+            self.assertEqual(
+                merged["telegram-approval"]["PreToolUse"][0]["hooks"][0]["timeout"],
+                315,
+            )
+            res_ok = check_hooks(hooks_file, app_dir=app_dir, env_file=env_file)
+            self.assertEqual(res_ok.status, "ok")
+
+        # 4. ApprovalBridge injects and clears AGY_TG_APPROVAL_TIMEOUT
+        os.environ["APPROVAL_TIMEOUT_SECONDS"] = "240"
+        with patch.object(bot_mod, "load_dotenv"):
+            bot = AgyTelegramBot()
+        self.assertEqual(bot.approval_timeout, 240.0)
+        self.assertEqual(bot.approval_bridge.approval_timeout, 240.0)
+        bot.approval_bridge.url = "http://127.0.0.1:9999/approve"
+        env_map: dict[str, str] = {}
+        bot.approval_bridge.inject_env(env_map, chat_id=42, enabled=True)
+        self.assertEqual(env_map["AGY_TG_APPROVAL_TIMEOUT"], "240")
+        bot.approval_bridge.inject_env(env_map, chat_id=42, enabled=False)
+        self.assertNotIn("AGY_TG_APPROVAL_TIMEOUT", env_map)
+
+    def test_approval_cards_show_explicit_flag_reasons(self) -> None:
+        self.assertIn("BypassSandbox", explain_command_approval_reason("ls", bypass_sandbox=True))
+        self.assertIn("纯只读", explain_command_approval_reason("free -h", allow_key="free -h"))
+        self.assertIn("Shell 管道", explain_command_approval_reason("echo hi | grep hi"))
+        self.assertIn("非纯只读", explain_command_approval_reason("rm -rf /tmp/x"))
+
+        async def _run() -> None:
+            cards: list[str] = []
+
+            async def _cap(chat_id: int, text: str, **_kw: object) -> object:
+                cards.append(text)
+                return SimpleNamespace(message_id=10 + len(cards), edit_text=AsyncMock())
+
+            bridge = ApprovalBridge(allowed_users={42}, approval_timeout=0.02)
+            bridge.bind_bot(SimpleNamespace(send_message=_cap))
+
+            await bridge.request_telegram_approval(
+                42, "run_command", {"CommandLine": "cat /etc/hosts | wc -l"}, "/root"
+            )
+            await bridge.request_telegram_approval(
+                42, "write_file", {"Path": "/root/agy-telegram-bot/.env"}, "/root"
+            )
+            await bridge.request_telegram_approval(
+                42, "write_file", {"Path": "/tmp/ordinary_note.txt"}, "/tmp"
+            )
+            await bridge.request_telegram_approval(
+                42, "schedule", {"DurationSeconds": 60, "Prompt": "ping"}, "/root"
+            )
+            await bridge.request_telegram_approval(
+                42, "mcp_custom_action", {"x": 1}, "/root"
+            )
+
+            self.assertIn("原因", cards[0])
+            self.assertIn("Shell 管道", cards[0])
+            self.assertIn("受控敏感/安全核心路径", cards[1])
+            self.assertIn("AGY_REQUIRE_FILE_APPROVAL", cards[2])
+            self.assertIn("内置高风险", cards[3])
+            self.assertIn("外部 MCP 或未知工具", cards[4])
+
+        asyncio.run(_run())
+
+    def test_xhigh_and_none_effort_picker_and_commands(self) -> None:
+        tiers = [t[0] for t in EFFORT_FLAG_OPTIONS]
+        self.assertIn("xhigh", tiers)
+        self.assertIn("none", tiers)
+        for t in tiers:
+            if t:
+                self.assertIn(t, EFFORT_TIER_META)
+
+        bot = AgyTelegramBot()
+        bot._restart_session_bg = AsyncMock()  # type: ignore[method-assign]
+        bot.fetch_available_models = AsyncMock(return_value=([("gemini-4-neon", "Gemini Neon")], None))  # type: ignore[method-assign]
+        owner = SimpleNamespace(id=42, username="owner")
+        priv_chat = SimpleNamespace(id=42, type="private")
+
+        # Effort picker renders xhigh & none buttons
+        _, markup = bot._build_default_effort_picker(bot.store.get(42))
+        flat_cb = [b.callback_data for row in markup.inline_keyboard for b in row]
+        self.assertIn("model:geff:xhigh", flat_cb)
+        self.assertIn("model:geff:none", flat_cb)
+
+        async def _run() -> None:
+            for arg, expected in (("xhigh", "xhigh"), ("none", "none"), ("default", "")):
+                msg = SimpleNamespace(reply_text=AsyncMock())
+                upd = SimpleNamespace(
+                    effective_user=owner,
+                    effective_chat=priv_chat,
+                    effective_message=msg,
+                )
+                await bot.cmd_effort(upd, SimpleNamespace(args=[arg]))
+                self.assertEqual(bot.store.get(42).effort, expected)
+
+        asyncio.run(_run())
+
+        # StateStore reloads both none and xhigh cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            sf = Path(tmp) / "state.json"
+            sf.write_text(json.dumps({"42": {"effort": "none", "agent": "reviewer"}}), encoding="utf-8")
+            store = BotStateStore(sf, ChatConfig(workdir=tmp))
+            self.assertEqual(store.get(42).effort, "none")
+            self.assertEqual(store.get(42).agent, "reviewer")
+
+    def test_agent_parser_validation_command_and_cmd_building(self) -> None:
+        # Parser supports JSON & text tables
+        parsed_json = parse_agy_agents_output(
+            json.dumps([{"name": "reviewer", "description": "Code review agent"}, "research"])
+        )
+        self.assertEqual(
+            parsed_json,
+            [("reviewer", "Code review agent"), ("research", "")],
+        )
+        parsed_txt = parse_agy_agents_output(
+            "NAME       DESCRIPTION\n----       -----------\n* ops-bot  Linux server ops\n"
+        )
+        self.assertEqual(parsed_txt, [("ops-bot", "Linux server ops")])
+
+        # Validation rejects flag injection & traversal
+        self.assertTrue(is_valid_agent_spec("reviewer"))
+        self.assertTrue(is_valid_agent_spec("team/code-review:v1"))
+        self.assertFalse(is_valid_agent_spec("--dangerously-skip-permissions"))
+        self.assertFalse(is_valid_agent_spec("-a"))
+        self.assertFalse(is_valid_agent_spec("../evil"))
+        self.assertFalse(is_valid_agent_spec("bad name"))
+
+        bot = AgyTelegramBot()
+        bot._restart_session_bg = AsyncMock()  # type: ignore[method-assign]
+        bot.fetch_available_agents = AsyncMock(  # type: ignore[method-assign]
+            return_value=([("reviewer", "Code review")], None)
+        )
+        owner = SimpleNamespace(id=42, username="owner")
+        priv_chat = SimpleNamespace(id=42, type="private")
+
+        async def _run() -> None:
+            # Invalid agent rejected
+            msg_bad = SimpleNamespace(reply_text=AsyncMock())
+            upd_bad = SimpleNamespace(
+                effective_user=owner, effective_chat=priv_chat, effective_message=msg_bad
+            )
+            await bot.cmd_agent(upd_bad, SimpleNamespace(args=["--help"]))
+            self.assertIn("无效的 Agent", msg_bad.reply_text.call_args.args[0])
+            self.assertEqual(bot.store.get(42).agent, "")
+            bot._restart_session_bg.assert_not_awaited()
+
+            # Valid agent set -> included in build_agy_cmd and /status card
+            msg_ok = SimpleNamespace(reply_text=AsyncMock())
+            upd_ok = SimpleNamespace(
+                effective_user=owner, effective_chat=priv_chat, effective_message=msg_ok
+            )
+            await bot.cmd_agent(upd_ok, SimpleNamespace(args=["reviewer"]))
+            self.assertEqual(bot.store.get(42).agent, "reviewer")
+            cmd = bot.build_agy_cmd(bot.store.get(42))
+            self.assertIn("--agent", cmd)
+            self.assertEqual(cmd[cmd.index("--agent") + 1], "reviewer")
+
+            status_html, _ = bot._build_status_card(42, ctx_stats=None, hook_health=(True, "ok"))
+            self.assertIn("角色", status_html)
+            self.assertIn("reviewer", status_html)
+
+            # Reset via callback agent:default
+            q_def = SimpleNamespace(
+                data="agent:default",
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+            )
+            await bot.on_agent_callback(
+                SimpleNamespace(callback_query=q_def, effective_user=owner, effective_chat=priv_chat),
+                SimpleNamespace(),
+            )
+            self.assertEqual(bot.store.get(42).agent, "")
+
+        asyncio.run(_run())
+
+        # agy-tg status reflects agent field when configured
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            (app_dir / "state.json").write_text(
+                json.dumps({"42": {"workdir": tmp, "agent": "ops-bot"}}),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = agy_tg.main(["--app-dir", tmp, "status"])
+            self.assertEqual(rc, 0)
+            self.assertIn("agent=ops-bot", buf.getvalue())
+
+    def test_chunk_safe_redelivery_handles_retry_after_and_avoids_duplicate_chunks(self) -> None:
+        bot = AgyTelegramBot()
+        long_part1 = ("第一段内容 " * 400).strip()
+        long_part2 = ("第二段内容 " * 400).strip()
+        long_reply = f"{long_part1}\n\n{long_part2}"
+
+        async def _run() -> None:
+            # 1. _send_direct_md retries RetryAfter (timedelta) cleanly
+            sent_retry: list[str] = []
+            calls = [0]
+
+            async def _retry_once(chat_id: int, text: str, **_kw: object) -> None:
+                calls[0] += 1
+                if calls[0] == 1:
+                    raise RetryAfter(timedelta(seconds=0.01))
+                sent_retry.append(text)
+
+            tg_bot1 = SimpleNamespace(send_message=AsyncMock(side_effect=_retry_once))
+            with patch("services.redelivery.asyncio.sleep", new=AsyncMock()):
+                await bot._send_direct_md(tg_bot1, 42, "单段限流恢复")
+            self.assertEqual(len(sent_retry), 1)
+
+            # 2. Multi-chunk redelivery where chunk 0 succeeds and chunk 1 fails only re-queues chunk 1
+            delivered_chunks: list[str] = []
+            fail_chunk2 = [True]
+
+            async def _partial_fail(chat_id: int, text: str, **_kw: object) -> None:
+                if "第二段内容" in text and fail_chunk2[0]:
+                    raise TelegramError("Connection dropped on chunk 2")
+                delivered_chunks.append(text)
+
+            tg_bot2 = SimpleNamespace(send_message=AsyncMock(side_effect=_partial_fail))
+            bot._undelivered_replies[42].append(long_reply)
+            with patch("services.redelivery.asyncio.sleep", new=AsyncMock()):
+                cnt1 = await bot._deliver_undelivered_for_chat(42, bot=tg_bot2)
+            self.assertEqual(cnt1, 0)
+            self.assertEqual(len(delivered_chunks), 1)
+            self.assertIn("第一段内容", delivered_chunks[0])
+            # Buffered remainder contains ONLY chunk 2 (no chunk 1!)
+            self.assertEqual(len(bot._undelivered_replies[42]), 1)
+            self.assertNotIn("第一段内容", bot._undelivered_replies[42][0])
+            self.assertIn("第二段内容", bot._undelivered_replies[42][0])
+
+            # Next redelivery delivers chunk 2 only — chunk 1 is NEVER duplicated!
+            fail_chunk2[0] = False
+            cnt2 = await bot._deliver_undelivered_for_chat(42, bot=tg_bot2)
+            self.assertEqual(cnt2, 1)
+            self.assertNotIn(42, bot._undelivered_replies)
+            self.assertEqual(len(delivered_chunks), 2)
+            self.assertIn("第二段内容", delivered_chunks[1])
+            self.assertNotIn("第一段内容", delivered_chunks[1])
+
+            # 3. send_final_reply raises PartialReplyDeliveryError when chunk 1 fails after chunk 0 sent
+            sent_final_calls = [0]
+
+            async def _reply_partial(text: str, **_kw: object) -> None:
+                sent_final_calls[0] += 1
+                if "第二段内容" in text:
+                    raise TelegramError("Socket reset on chunk 2")
+
+            upd = SimpleNamespace(
+                effective_chat=SimpleNamespace(id=42, type="private"),
+                effective_message=SimpleNamespace(reply_text=AsyncMock(side_effect=_reply_partial)),
+            )
+            with patch("handlers.messaging.asyncio.sleep", new=AsyncMock()):
+                with self.assertRaises(PartialReplyDeliveryError) as ctx:
+                    await bot.send_final_reply(upd, None, long_reply)
+            self.assertIn("第二段内容", ctx.exception.remaining_text)
+            self.assertNotIn("第一段内容", ctx.exception.remaining_text)
+
+        asyncio.run(_run())
+
+    def test_declarative_hot_restart_freeze_blocks_all_downgrades_and_escalations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "safe_ws"
+            ws.mkdir()
+            os.environ["REQUIRE_APPROVAL_HOOK"] = "true"
+            os.environ["AGY_REQUIRE_FILE_APPROVAL"] = "true"
+            os.environ["AGY_DENY_UNKNOWN_TOOLS"] = "true"
+            os.environ["AGY_STRICT_ENV"] = "true"
+            os.environ["ALLOW_UNSAFE_MODE"] = "false"
+            os.environ["ALLOW_SANDBOX_OFF"] = "false"
+            os.environ["ALLOWED_WORKDIRS"] = str(ws)
+
+            with patch.object(bot_mod, "load_dotenv"):
+                initial_bot = AgyTelegramBot()
+            export_hot_restart_env(initial_bot)
+
+            # Attempt to downgrade every defense and escalate unsafe/sandbox/users across hot restart
+            os.environ["REQUIRE_APPROVAL_HOOK"] = "false"
+            os.environ["AGY_REQUIRE_FILE_APPROVAL"] = "false"
+            os.environ["AGY_DENY_UNKNOWN_TOOLS"] = "false"
+            os.environ["AGY_STRICT_ENV"] = "false"
+            os.environ["ALLOW_UNSAFE_MODE"] = "true"
+            os.environ["ALLOW_SANDBOX_OFF"] = "true"
+            os.environ["ALLOWED_USER_IDS"] = "42,999"
+            os.environ["ALLOWED_WORKDIRS"] = "/tmp"
+
+            hot, prev = pop_hot_restart_prev_state()
+            self.assertTrue(hot)
+            policy = resolve_security_policy(hot, prev)
+            self.assertTrue(policy.require_approval_hook)
+            self.assertTrue(policy.require_file_approval)
+            self.assertTrue(policy.deny_unknown_tools)
+            self.assertTrue(policy.strict_env)
+            self.assertFalse(policy.allow_unsafe_mode)
+            self.assertFalse(policy.allow_sandbox_off)
+            self.assertEqual(policy.allowed_users, {42})
+            self.assertEqual(policy.allowed_workdirs, (ws.resolve(),))
+
+    def test_auto_mode_official_alignment_and_bot_code_session_allowlist(self) -> None:
+        import subprocess
+        import sys
+
+        # 1. File tier classification & symlink downgrade prevention
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / "botapp"
+            home_dir = Path(tmp) / "home"
+            for rel in (
+                "bot.py",
+                "handlers/commands.py",
+                "ui/cards.py",
+                "services/session_service.py",
+                "services/security_policy.py",
+                "telemetry/cli_parsers.py",
+                "telemetry/command_guard.py",
+                "approval_hook.py",
+                "approval_bridge.py",
+                "audit_log.py",
+                "install-service.sh",
+                ".env",
+                "state.json",
+                ".venv/lib/site.py",
+            ):
+                p = app_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("", encoding="utf-8")
+
+            # Symlink inside handlers/ pointing to .env or approval_hook.py MUST stay critical!
+            sym_env = app_dir / "handlers" / "sneaky_env.py"
+            sym_env.symlink_to(app_dir / ".env")
+            sym_hook = app_dir / "handlers" / "sneaky_hook.py"
+            sym_hook.symlink_to(app_dir / "approval_hook.py")
+
+            for rel in ("bot.py", "handlers/commands.py", "ui/cards.py", "services/session_service.py", "telemetry/cli_parsers.py"):
+                self.assertEqual(
+                    classify_protected_file_target({"Path": str(app_dir / rel)}, cwd=tmp, app_dir=app_dir, home_dir=home_dir),
+                    "bot_code",
+                    msg=rel,
+                )
+            for rel in (
+                ".env",
+                "approval_hook.py",
+                "approval_bridge.py",
+                "audit_log.py",
+                "services/security_policy.py",
+                "telemetry/command_guard.py",
+                "install-service.sh",
+                "state.json",
+                ".venv/lib/site.py",
+                "handlers/sneaky_env.py",
+                "handlers/sneaky_hook.py",
+            ):
+                self.assertEqual(
+                    classify_protected_file_target({"Path": str(app_dir / rel)}, cwd=tmp, app_dir=app_dir, home_dir=home_dir),
+                    "critical",
+                    msg=rel,
+                )
+            self.assertEqual(
+                classify_protected_file_target({}, cwd=tmp, app_dir=app_dir, home_dir=home_dir),
+                "critical",
+            )
+            self.assertEqual(
+                classify_protected_file_target({"Path": str(Path(tmp) / "other.py")}, cwd=tmp, app_dir=app_dir, home_dir=home_dir),
+                "none",
+            )
+
+        # 2. Subprocess hook: auto + sandbox=1 auto-allows sandboxed run_command ONLY
+        hook_script = REPO_ROOT / "approval_hook.py"
+
+        def _exec_hook(tool_name: str, args: dict[str, object], mode: str, sandbox: str) -> dict[str, object]:
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "AGY_TG_MODE": mode,
+                "AGY_TG_SANDBOX": sandbox,
+                # Deliberately unreachable bridge URL: anything requiring approval fails closed with deny
+                "AGY_TG_APPROVAL_URL": "http://127.0.0.1:1/approve",
+                "AGY_TG_APPROVAL_TOKEN": "tok",
+                "AGY_TG_CHAT_ID": "42",
+            }
+            proc = subprocess.run(
+                [sys.executable, str(hook_script)],
+                input=json.dumps({"toolCall": {"name": tool_name, "args": args}, "cwd": str(REPO_ROOT)}),
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            return json.loads(proc.stdout.strip())
+
+        # auto + sandbox=1 + sandboxed command -> allow (delegated to official auto+sandbox)
+        self.assertEqual(
+            _exec_hook("run_command", {"CommandLine": "pytest -q"}, "auto", "1")["decision"],
+            "allow",
+        )
+        # auto + sandbox=1 + BypassSandbox=True (or "true") -> MUST require approval (deny here)
+        self.assertEqual(
+            _exec_hook("run_command", {"CommandLine": "curl https://x", "BypassSandbox": True}, "auto", "1")["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            _exec_hook("run_command", {"CommandLine": "curl https://x", "BypassSandbox": "true"}, "auto", "1")["decision"],
+            "deny",
+        )
+        # auto + sandbox=0 (sandbox OFF) -> MUST NOT auto-allow bare commands
+        self.assertEqual(
+            _exec_hook("run_command", {"CommandLine": "ls"}, "auto", "0")["decision"],
+            "deny",
+        )
+        # accept-edits + sandbox=1 -> MUST still gate run_command
+        self.assertEqual(
+            _exec_hook("run_command", {"CommandLine": "ls"}, "accept-edits", "1")["decision"],
+            "deny",
+        )
+        # auto + sandbox=1 still gates high-risk tools, MCP tools, and protected files
+        self.assertEqual(
+            _exec_hook("schedule", {"DurationSeconds": 60, "Prompt": "x"}, "auto", "1")["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            _exec_hook("edit_file", {"Path": str(REPO_ROOT / "handlers" / "commands.py")}, "auto", "1")["decision"],
+            "deny",
+        )
+
+        # 3. ApprovalBridge: bot_code gets session button, auto-approves subsequent bot_code, never critical!
+        async def _run_bridge() -> None:
+            cards: list[tuple[str, object]] = []
+
+            async def _cap(chat_id: int, text: str, reply_markup: object = None, **_kw: object) -> object:
+                cards.append((text, reply_markup))
+                return SimpleNamespace(message_id=200 + len(cards), edit_text=AsyncMock())
+
+            bridge = ApprovalBridge(allowed_users={42}, approval_timeout=5.0)
+            bridge.bind_bot(SimpleNamespace(send_message=_cap))
+
+            task = asyncio.create_task(
+                bridge.request_telegram_approval(
+                    42,
+                    "edit_file",
+                    {"Path": str(REPO_ROOT / "handlers" / "commands.py")},
+                    str(REPO_ROOT),
+                )
+            )
+            await asyncio.sleep(0.02)
+            self.assertEqual(len(cards), 1)
+            mk1 = cards[0][1]
+            row0 = mk1.inline_keyboard[0]  # type: ignore[attr-defined]
+            self.assertEqual(len(row0), 2)
+            self.assertEqual(row0[1].text, "✅ 本会话允许改业务代码")
+            self.assertTrue(row0[1].callback_data.startswith("approve:session:"))
+
+            query = SimpleNamespace(
+                data=row0[1].callback_data,
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+                edit_message_reply_markup=AsyncMock(),
+            )
+            await bridge.handle_callback(
+                SimpleNamespace(
+                    callback_query=query,
+                    effective_chat=SimpleNamespace(id=42),
+                    effective_user=SimpleNamespace(id=42),
+                ),
+                lambda _u: True,
+            )
+            res1 = await task
+            self.assertEqual(res1["decision"], "allow")
+            self.assertIn(BOT_CODE_SESSION_ALLOW_KEY, bridge.get_session_allowlist(42))
+
+            # Subsequent bot business code edit auto-approves without prompting
+            res2 = await bridge.request_telegram_approval(
+                42,
+                "edit_file",
+                {"Path": str(REPO_ROOT / "ui" / "cards.py")},
+                str(REPO_ROOT),
+            )
+            self.assertEqual(res2["decision"], "allow")
+            self.assertEqual(len(cards), 1)
+
+            # Critical file (approval_hook.py / security_policy.py) STILL prompts with NO session button!
+            bridge.approval_timeout = 0.02
+            res3 = await bridge.request_telegram_approval(
+                42,
+                "edit_file",
+                {"Path": str(REPO_ROOT / "services" / "security_policy.py")},
+                str(REPO_ROOT),
+            )
+            self.assertEqual(res3["decision"], "deny")
+            self.assertEqual(len(cards), 2)
+            flat_cb = [b.callback_data for row in cards[1][1].inline_keyboard for b in row]  # type: ignore[attr-defined]
+            self.assertFalse(any(cb.startswith("approve:session:") for cb in flat_cb))
+
+            # Strict require_file_approval=True disables session allowlist for bot_code
+            strict_bridge = ApprovalBridge(
+                allowed_users={42}, approval_timeout=0.02, require_file_approval=True
+            )
+            strict_cards: list[object] = []
+
+            async def _cap_strict(chat_id: int, text: str, reply_markup: object = None, **_kw: object) -> object:
+                strict_cards.append(reply_markup)
+                return SimpleNamespace(message_id=300, edit_text=AsyncMock())
+
+            strict_bridge.bind_bot(SimpleNamespace(send_message=_cap_strict))
+            await strict_bridge.request_telegram_approval(
+                42,
+                "edit_file",
+                {"Path": str(REPO_ROOT / "handlers" / "commands.py")},
+                str(REPO_ROOT),
+            )
+            flat_strict = [b.callback_data for row in strict_cards[0].inline_keyboard for b in row]  # type: ignore[attr-defined]
+            self.assertFalse(any(cb.startswith("approve:session:") for cb in flat_strict))
+
+        asyncio.run(_run_bridge())
+
+        # 4. _build_session_env exposes AGY_TG_MODE and AGY_TG_SANDBOX accurately
+        bot = AgyTelegramBot()
+        env_auto = bot._build_session_env(42, ChatConfig(mode="auto", sandbox=True))
+        self.assertEqual(env_auto["AGY_TG_MODE"], "auto")
+        self.assertEqual(env_auto["AGY_TG_SANDBOX"], "1")
+        env_nosb = bot._build_session_env(42, ChatConfig(mode="auto", sandbox=False))
+        self.assertEqual(env_nosb["AGY_TG_SANDBOX"], "0")
+
+
+if __name__ == "__main__":
+    unittest.main()

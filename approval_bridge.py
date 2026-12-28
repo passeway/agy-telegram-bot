@@ -15,12 +15,18 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 
-from agy_telemetry import _h, approval_command_key
-from approval_hook import extract_file_target_path, is_known_tool
+from agy_telemetry import _h, approval_command_key, explain_command_approval_reason
+from approval_hook import (
+    classify_protected_file_target,
+    extract_file_target_path,
+    is_known_tool,
+)
 from audit_log import ApprovalAuditLog
 from session_runtime import PendingApproval
 
 logger = logging.getLogger("agy-telegram-bot")
+
+BOT_CODE_SESSION_ALLOW_KEY = "edit:bot-code"
 
 
 class ApprovalBridge:
@@ -31,9 +37,11 @@ class ApprovalBridge:
         allowed_users: set[int],
         approval_timeout: float = 120.0,
         audit_log_path: Path | None = None,
+        require_file_approval: bool = False,
     ) -> None:
         self.allowed_users = allowed_users
         self.approval_timeout = approval_timeout
+        self.require_file_approval = require_file_approval
         self.token: str = secrets.token_hex(24)
         self.server: asyncio.AbstractServer | None = None
         self.url: str | None = None
@@ -99,10 +107,12 @@ class ApprovalBridge:
             env["AGY_TG_APPROVAL_URL"] = self.url
             env["AGY_TG_APPROVAL_TOKEN"] = self.token
             env["AGY_TG_CHAT_ID"] = str(chat_id)
+            env["AGY_TG_APPROVAL_TIMEOUT"] = str(int(self.approval_timeout))
         else:
             env.pop("AGY_TG_APPROVAL_URL", None)
             env.pop("AGY_TG_APPROVAL_TOKEN", None)
             env.pop("AGY_TG_CHAT_ID", None)
+            env.pop("AGY_TG_APPROVAL_TIMEOUT", None)
 
     async def start(self) -> str | None:
         self.server = await asyncio.start_server(
@@ -337,8 +347,25 @@ class ApprovalBridge:
             summary = f"{tool_name} 修改受控或需审批文件"
             bypass_sandbox = False
             display_cmd = f"[{tool_name}] {target_path}"
-            allow_key = None
             card_title = "▎<b>请求授权修改文件</b>"
+            protection_tier = classify_protected_file_target(tool_args, cwd)
+            if protection_tier == "critical":
+                allow_key = None
+                flag_reason = "命中受控敏感/安全核心路径（仅限单次授权）"
+            elif protection_tier == "bot_code":
+                allow_key = (
+                    None
+                    if self.require_file_approval
+                    else BOT_CODE_SESSION_ALLOW_KEY
+                )
+                flag_reason = (
+                    "命中 Bot 业务代码目录（已开启全文件审批，仅限单次授权）"
+                    if self.require_file_approval
+                    else "命中 Bot 业务代码目录（可按本会话批量放行）"
+                )
+            else:
+                allow_key = None
+                flag_reason = "已开启全文件修改审批 (AGY_REQUIRE_FILE_APPROVAL)"
         elif is_run_command:
             command = str(
                 tool_args.get("CommandLine")
@@ -358,6 +385,11 @@ class ApprovalBridge:
                 path_env=path_env,
             )
             card_title = "▎<b>请求授权执行命令</b>"
+            flag_reason = explain_command_approval_reason(
+                command,
+                bypass_sandbox=bypass_sandbox,
+                allow_key=allow_key,
+            )
         else:
             command = ""
             bypass_sandbox = False
@@ -367,9 +399,11 @@ class ApprovalBridge:
             if is_known_tool(tool_name):
                 summary = f"内置高风险工具调用: {tool_name}"
                 card_title = "▎<b>请求授权调用高风险工具</b>"
+                flag_reason = f"内置高风险/后台控制工具 ({tool_name})，仅限单次授权"
             else:
                 summary = f"⚠️ 外部/未知工具（MCP 或新工具）: {tool_name}"
                 card_title = "▎<b>请求授权调用外部/未知工具</b>"
+                flag_reason = f"外部 MCP 或未知工具 ({tool_name})，仅限单次授权"
 
         if allow_key and allow_key in self.session_allowed_cmds.get(chat_id, set()):
             logger.info(
@@ -432,6 +466,8 @@ class ApprovalBridge:
         meta_lines: list[str] = []
         if cwd:
             meta_lines.append(f"目录  <code>{_h(cwd)}</code>")
+        if flag_reason:
+            meta_lines.append(f"原因  <i>{_h(flag_reason)}</i>")
         if summary:
             meta_lines.append(f"<i>说明: {_h(summary)}</i>")
         if bypass_sandbox:
@@ -451,9 +487,12 @@ class ApprovalBridge:
             InlineKeyboardButton("✅ 允许本次", callback_data=f"approve:once:{request_id}")
         ]
         if allow_key:
-            label = f"✅ 本会话允许 {allow_key}"
-            if len(label) > 32:
-                label = label[:29] + "..."
+            if allow_key == BOT_CODE_SESSION_ALLOW_KEY:
+                label = "✅ 本会话允许改业务代码"
+            else:
+                label = f"✅ 本会话允许 {allow_key}"
+                if len(label) > 32:
+                    label = label[:29] + "..."
             row1.append(
                 InlineKeyboardButton(
                     label, callback_data=f"approve:session:{request_id}"
@@ -600,7 +639,11 @@ class ApprovalBridge:
             toast = "已授权本次执行"
             header = "✅ 已授权本次执行"
         elif action == "session":
-            if pending.allow_key:
+            if pending.allow_key == BOT_CODE_SESSION_ALLOW_KEY:
+                self.session_allowed_cmds[pending.chat_id].add(pending.allow_key)
+                header = "✅ 已授权（本会话自动放行改 Bot 业务代码）"
+                toast = "本会话已放行改 Bot 业务代码"
+            elif pending.allow_key:
                 self.session_allowed_cmds[pending.chat_id].add(pending.allow_key)
                 header = f"✅ 已授权（本会话自动放行: {pending.allow_key}）"
                 toast = f"本会话已放行 {pending.allow_key}"

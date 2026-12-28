@@ -227,3 +227,22 @@ def approval_command_key(
     if exe_low in SAFE_SESSION_BINARIES:
         return normalized
     return None
+
+
+def explain_command_approval_reason(
+    command: str,
+    bypass_sandbox: bool = False,
+    *,
+    allow_key: str | None = None,
+) -> str:
+    """Return a concise human-readable reason explaining why a command triggered approval."""
+    if bypass_sandbox:
+        return "请求在沙箱外运行 (BypassSandbox)，仅限单次授权"
+    if allow_key:
+        return "纯只读系统命令（可加入本会话自动放行）"
+    text = (command or "").strip()
+    if len(text) > MAX_SESSION_ALLOW_CMD_LEN:
+        return f"命令超过 {MAX_SESSION_ALLOW_CMD_LEN} 字符上限，仅限单次授权"
+    if SHELL_META_RE.search(text):
+        return "包含 Shell 管道/连接符/重定向或变量展开，仅限单次授权"
+    return "非纯只读白名单命令（可能修改状态或受仓库配置影响），需人工确认"

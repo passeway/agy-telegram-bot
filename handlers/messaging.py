@@ -20,6 +20,7 @@ from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import ContextTypes
 
 from agy_telemetry import _h
+from services.redelivery import PartialReplyDeliveryError, _retry_after_seconds
 from session_runtime import (
     MAX_UPLOAD_BYTES,
     normalize_passthrough_command,
@@ -30,19 +31,6 @@ from tg_markdown import markdown_to_telegram_html, split_markdown_chunks
 logger = logging.getLogger("agy-telegram-bot")
 
 MAX_QUEUED_PROMPTS = 3
-
-
-def _retry_after_seconds(exc: RetryAfter) -> float:
-    """Extract RetryAfter delay in seconds, compatible with both int/float and timedelta."""
-    raw = getattr(exc, "_retry_after", None)
-    if raw is None:
-        raw = getattr(exc, "retry_after", 1.0)
-    if hasattr(raw, "total_seconds"):
-        return max(0.0, float(raw.total_seconds()))
-    try:
-        return max(0.0, float(raw))
-    except (TypeError, ValueError):
-        return 1.0
 
 
 @dataclass
@@ -260,16 +248,26 @@ class MessagingMixin:
         chat = getattr(update, "effective_chat", None)
         chat_id = getattr(chat, "id", None)
         chunks = split_markdown_chunks(text)
+
+        async def _send_chunks_from(start_idx: int) -> None:
+            for idx in range(start_idx, len(chunks)):
+                try:
+                    await self.safe_reply_md(update, chunks[idx])
+                except TelegramError as exc:
+                    if idx > 0:
+                        raise PartialReplyDeliveryError(
+                            str(exc), remaining_text="\n".join(chunks[idx:])
+                        ) from exc
+                    raise
+
         if status_msg is not None and isinstance(chat_id, int):
             if self._is_above_approval_card(chat_id, status_msg):
                 old_msg = status_msg
-                for chunk in chunks:
-                    await self.safe_reply_md(update, chunk)
+                await _send_chunks_from(0)
                 await self._retire_old_status_msg(old_msg)
                 return
         if status_msg is None:
-            for chunk in chunks:
-                await self.safe_reply_md(update, chunk)
+            await _send_chunks_from(0)
         else:
             edited = await self.safe_edit(
                 status_msg, chunks[0], retry_on_rate_limit=True
@@ -284,8 +282,8 @@ class MessagingMixin:
                 if callable(delete_fn):
                     with suppress(Exception):
                         await delete_fn()
-            for extra in chunks[1:]:
-                await self.safe_reply_md(update, extra)
+            if len(chunks) > 1:
+                await _send_chunks_from(1)
 
     async def _typing_loop(
         self, bot: Any, chat_id: int, stop_event: asyncio.Event
