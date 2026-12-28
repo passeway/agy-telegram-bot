@@ -667,6 +667,80 @@ class TestV141Upgrades(unittest.TestCase):
         env_nosb = bot._build_session_env(42, ChatConfig(mode="auto", sandbox=False))
         self.assertEqual(env_nosb["AGY_TG_SANDBOX"], "0")
 
+    def test_one_click_install_script_syntax_and_non_destructive_env_flow(self) -> None:
+        import shutil
+        import stat
+        import subprocess
+        import sys
+
+        install_sh = REPO_ROOT / "install.sh"
+        self.assertTrue(install_sh.is_file())
+
+        # 1. Valid bash syntax
+        proc_syntax = subprocess.run(
+            ["bash", "-n", str(install_sh)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(proc_syntax.returncode, 0, msg=proc_syntax.stderr)
+
+        # 2. Offline dry run (AGY_TG_SKIP_SERVICE=1) creates 0600 .env from env vars, then preserves it on re-run
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "app"
+            work.mkdir()
+            (work / "bot.py").write_text("# stub\n", encoding="utf-8")
+            (work / "install-service.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            (work / "requirements.txt").write_text("# empty\n", encoding="utf-8")
+            shutil.copy2(REPO_ROOT / ".env.example", work / ".env.example")
+            shutil.copy2(install_sh, work / "install.sh")
+
+            # Fake .venv with real python3 and offline no-op pip
+            venv_bin = work / ".venv" / "bin"
+            venv_bin.mkdir(parents=True)
+            (venv_bin / "python").symlink_to(sys.executable)
+            fake_pip = venv_bin / "pip"
+            fake_pip.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_pip, 0o755)
+
+            env1 = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": tmp,
+                "INSTALL_DIR": str(work),
+                "AGY_TG_SKIP_SERVICE": "1",
+                "TELEGRAM_BOT_TOKEN": "123456:TESTTOKEN",
+                "ALLOWED_USER_IDS": "42",
+                "AGY_MODE": "auto",
+            }
+            p1 = subprocess.run(
+                ["bash", str(work / "install.sh")],
+                capture_output=True,
+                text=True,
+                env=env1,
+                timeout=10,
+            )
+            self.assertEqual(p1.returncode, 0, msg=p1.stdout + p1.stderr)
+            env_file = work / ".env"
+            self.assertTrue(env_file.is_file())
+            self.assertEqual(stat.S_IMODE(env_file.stat().st_mode), 0o600)
+            content1 = env_file.read_text(encoding="utf-8")
+            self.assertIn("TELEGRAM_BOT_TOKEN=123456:TESTTOKEN", content1)
+            self.assertIn("ALLOWED_USER_IDS=42", content1)
+            self.assertIn("AGY_MODE=auto", content1)
+
+            # Re-run with different token MUST preserve existing .env (non-destructive upgrade)
+            env2 = dict(env1, TELEGRAM_BOT_TOKEN="999999:SHOULD_NOT_OVERWRITE")
+            p2 = subprocess.run(
+                ["bash", str(work / "install.sh")],
+                capture_output=True,
+                text=True,
+                env=env2,
+                timeout=10,
+            )
+            self.assertEqual(p2.returncode, 0, msg=p2.stdout + p2.stderr)
+            self.assertIn("TELEGRAM_BOT_TOKEN=123456:TESTTOKEN", env_file.read_text(encoding="utf-8"))
+            self.assertNotIn("SHOULD_NOT_OVERWRITE", env_file.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
