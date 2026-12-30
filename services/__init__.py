@@ -22,6 +22,7 @@ from .session_service import (
     is_workdir_allowed,
     parse_allowed_workdirs,
 )
+from .turn_runner import TurnRunnerMixin
 
 __all__ = [
     "FROZEN_BOOL_SPECS",
@@ -30,6 +31,7 @@ __all__ = [
     "RedeliveryMixin",
     "SecurityPolicySnapshot",
     "SessionServiceMixin",
+    "TurnRunnerMixin",
     "WorkdirNotAllowedError",
     "WorkdirNotFoundError",
     "_BOT_PRIVATE_ENV_KEYS",

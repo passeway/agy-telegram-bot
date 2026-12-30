@@ -384,17 +384,17 @@ class ApprovalBridge:
             except Exception:
                 pass
 
-    async def request_telegram_approval(
+    def _classify_approval_request(
         self,
+        *,
         chat_id: int,
         tool_name: str,
         tool_args: dict[str, Any],
         cwd: str,
-        path_env: str | None = None,
-    ) -> dict[str, str]:
-        is_file_edit = tool_name in ("write_file", "edit_file")
-        is_run_command = tool_name == "run_command"
-        if is_file_edit:
+        path_env: str | None,
+    ) -> tuple[dict[str, Any] | None, dict[str, str] | None]:
+        """Classify a tool approval request into card/policy metadata or an immediate deny."""
+        if tool_name in ("write_file", "edit_file"):
             target_path = extract_file_target_path(tool_args)
             if not target_path:
                 reason = "Unable to identify target file path for approval; denied fail-closed."
@@ -408,8 +408,7 @@ class ApprovalBridge:
                     bypass_sandbox=False,
                     reason=reason,
                 )
-                return {"decision": "deny", "reason": reason}
-            command = ""
+                return None, {"decision": "deny", "reason": reason}
             summary = f"{tool_name} 修改受控或需审批文件"
             bypass_sandbox = False
             display_cmd = f"[{tool_name}] {target_path}"
@@ -432,7 +431,7 @@ class ApprovalBridge:
             else:
                 allow_key = None
                 flag_reason = "已开启全文件修改审批 (AGY_REQUIRE_FILE_APPROVAL)"
-        elif is_run_command:
+        elif tool_name == "run_command":
             command = str(
                 tool_args.get("CommandLine")
                 or tool_args.get("command")
@@ -468,7 +467,6 @@ class ApprovalBridge:
                 )
             )
         else:
-            command = ""
             bypass_sandbox = False
             allow_key = None
             serialized = json.dumps(tool_args, ensure_ascii=False)
@@ -482,65 +480,31 @@ class ApprovalBridge:
                 card_title = "▎<b>请求授权调用外部/未知工具</b>"
                 flag_reason = f"外部 MCP 或未知工具 ({tool_name})，仅限单次授权"
 
-        if allow_key and allow_key in self.session_allowed_cmds.get(chat_id, set()):
-            logger.info(
-                "Auto-approved session-allowed command (%s) for chat=%s",
-                allow_key,
-                chat_id,
-            )
-            reason = f"Session-allowed command ({allow_key}) in Telegram."
-            self._record_audit(
-                chat_id=chat_id,
-                decision="allow",
-                action="session_auto",
-                tool_name=tool_name,
-                target=display_cmd,
-                cwd=cwd,
-                bypass_sandbox=bypass_sandbox,
-                allow_key=allow_key,
-                reason=reason,
-            )
-            return {
-                "decision": "allow",
-                "reason": reason,
-            }
-
-        if self._bot is None:
-            reason = "Telegram bot application is not ready."
-            self._record_audit(
-                chat_id=chat_id,
-                decision="deny",
-                action="error",
-                tool_name=tool_name,
-                target=display_cmd,
-                cwd=cwd,
-                bypass_sandbox=bypass_sandbox,
-                allow_key=allow_key,
-                reason=reason,
-            )
-            return {
-                "decision": "deny",
-                "reason": reason,
-            }
-
-        request_id = secrets.token_hex(6)
-        future: asyncio.Future[dict[str, str]] = (
-            asyncio.get_running_loop().create_future()
+        return (
+            {
+                "display_cmd": display_cmd,
+                "summary": summary,
+                "bypass_sandbox": bypass_sandbox,
+                "allow_key": allow_key,
+                "card_title": card_title,
+                "flag_reason": flag_reason,
+            },
+            None,
         )
-        pending = PendingApproval(
-            request_id=request_id,
-            chat_id=chat_id,
-            command=display_cmd,
-            cwd=cwd,
-            bypass_sandbox=bypass_sandbox,
-            allow_key=allow_key,
-            future=future,
-            created_at=time.monotonic(),
-            tool_name=tool_name,
-            flag_reason=flag_reason,
-        )
-        self.pending_approvals[request_id] = pending
 
+    def _build_pending_card(
+        self,
+        *,
+        request_id: str,
+        card_title: str,
+        cwd: str,
+        flag_reason: str,
+        summary: str,
+        bypass_sandbox: bool,
+        display_cmd: str,
+        allow_key: str | None,
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        """Render the HTML body and inline buttons for an active approval request."""
         meta_lines: list[str] = []
         if cwd and flag_reason:
             meta_lines.append(
@@ -585,52 +549,215 @@ class ApprovalBridge:
             row1,
             [InlineKeyboardButton("❌ 拒绝", callback_data=f"approve:deny:{request_id}")],
         ]
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
 
-        async def _send_prompt_card() -> Any:
-            html_body = "\n".join(lines)
-            markup = InlineKeyboardMarkup(rows)
-            async with self._send_locks[chat_id]:
-                for attempt in range(2):
+    async def _send_prompt_card(
+        self,
+        *,
+        chat_id: int,
+        html_body: str,
+        markup: InlineKeyboardMarkup,
+        future: asyncio.Future[dict[str, str]],
+        cwd: str,
+        flag_reason: str,
+        display_cmd: str,
+    ) -> Any:
+        """Send an approval prompt card serialized per chat with retry and plain-text fallback."""
+        async with self._send_locks[chat_id]:
+            for attempt in range(2):
+                if future.done():
+                    return None
+                try:
+                    return await self._bot.send_message(
+                        chat_id=chat_id,
+                        text=html_body,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=markup,
+                    )
+                except RetryAfter as exc:
+                    if attempt == 0:
+                        await asyncio.sleep(
+                            min(_retry_after_seconds(exc) + 0.5, 10.0)
+                        )
+                        continue
+                    raise
+                except BadRequest:
                     if future.done():
                         return None
-                    try:
-                        return await self._bot.send_message(
-                            chat_id=chat_id,
-                            text=html_body,
-                            parse_mode=ParseMode.HTML,
-                            reply_markup=markup,
-                        )
-                    except RetryAfter as exc:
-                        if attempt == 0:
-                            await asyncio.sleep(
-                                min(_retry_after_seconds(exc) + 0.5, 10.0)
-                            )
-                            continue
-                        raise
-                    except BadRequest:
-                        if future.done():
-                            return None
-                        plain_lines = [
-                            "请求授权操作",
-                            f"目录: {cwd}" if cwd else "",
-                            f"原因: {flag_reason}" if flag_reason else "",
-                            display_cmd[:1500],
-                            f"{int(self.approval_timeout)} 秒内未操作将自动拒绝",
-                        ]
-                        return await self._bot.send_message(
-                            chat_id=chat_id,
-                            text="\n".join(ln for ln in plain_lines if ln),
-                            reply_markup=markup,
-                        )
-                    except TelegramError:
-                        if attempt == 0:
-                            await asyncio.sleep(0.8)
-                            continue
-                        raise
-            raise TelegramError("Approval prompt delivery exhausted retries.")
+                    plain_lines = [
+                        "请求授权操作",
+                        f"目录: {cwd}" if cwd else "",
+                        f"原因: {flag_reason}" if flag_reason else "",
+                        display_cmd[:1500],
+                        f"{int(self.approval_timeout)} 秒内未操作将自动拒绝",
+                    ]
+                    return await self._bot.send_message(
+                        chat_id=chat_id,
+                        text="\n".join(ln for ln in plain_lines if ln),
+                        reply_markup=markup,
+                    )
+                except TelegramError:
+                    if attempt == 0:
+                        await asyncio.sleep(0.8)
+                        continue
+                    raise
+        raise TelegramError("Approval prompt delivery exhausted retries.")
+
+    async def _await_approval_decision(
+        self,
+        *,
+        pending: PendingApproval,
+        future: asyncio.Future[dict[str, str]],
+    ) -> dict[str, str]:
+        """Await user callback decision, handling timeout and cancellation cleanly."""
+        try:
+            return await asyncio.wait_for(future, timeout=self.approval_timeout)
+        except asyncio.TimeoutError:
+            self.pending_approvals.pop(pending.request_id, None)
+            if pending.message is not None:
+                try:
+                    await pending.message.edit_text(
+                        self._render_resolved_card(
+                            "⏱️ 已超时 · 自动拒绝",
+                            cwd=pending.cwd,
+                            flag_reason=pending.flag_reason,
+                            command=pending.command,
+                        ),
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=None,
+                    )
+                except TelegramError:
+                    pass
+            reason = "Telegram approval timed out."
+            self._record_audit(
+                chat_id=pending.chat_id,
+                decision="deny",
+                action="timeout",
+                tool_name=pending.tool_name,
+                target=pending.command,
+                cwd=pending.cwd,
+                bypass_sandbox=pending.bypass_sandbox,
+                allow_key=pending.allow_key,
+                request_id=pending.request_id,
+                reason=reason,
+            )
+            return {"decision": "deny", "reason": reason}
+        except asyncio.CancelledError:
+            self.pending_approvals.pop(pending.request_id, None)
+            reason = "Approval request cancelled."
+            self._record_audit(
+                chat_id=pending.chat_id,
+                decision="deny",
+                action="cancelled",
+                tool_name=pending.tool_name,
+                target=pending.command,
+                cwd=pending.cwd,
+                bypass_sandbox=pending.bypass_sandbox,
+                allow_key=pending.allow_key,
+                request_id=pending.request_id,
+                reason=reason,
+            )
+            return {"decision": "deny", "reason": reason}
+
+    async def request_telegram_approval(
+        self,
+        chat_id: int,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        cwd: str,
+        path_env: str | None = None,
+    ) -> dict[str, str]:
+        meta, early_deny = self._classify_approval_request(
+            chat_id=chat_id,
+            tool_name=tool_name,
+            tool_args=tool_args,
+            cwd=cwd,
+            path_env=path_env,
+        )
+        if early_deny is not None or meta is None:
+            return early_deny or {"decision": "deny", "reason": "Denied."}
+
+        display_cmd: str = meta["display_cmd"]
+        summary: str = meta["summary"]
+        bypass_sandbox: bool = meta["bypass_sandbox"]
+        allow_key: str | None = meta["allow_key"]
+        card_title: str = meta["card_title"]
+        flag_reason: str = meta["flag_reason"]
+
+        if allow_key and allow_key in self.session_allowed_cmds.get(chat_id, set()):
+            logger.info(
+                "Auto-approved session-allowed command (%s) for chat=%s",
+                allow_key,
+                chat_id,
+            )
+            reason = f"Session-allowed command ({allow_key}) in Telegram."
+            self._record_audit(
+                chat_id=chat_id,
+                decision="allow",
+                action="session_auto",
+                tool_name=tool_name,
+                target=display_cmd,
+                cwd=cwd,
+                bypass_sandbox=bypass_sandbox,
+                allow_key=allow_key,
+                reason=reason,
+            )
+            return {"decision": "allow", "reason": reason}
+
+        if self._bot is None:
+            reason = "Telegram bot application is not ready."
+            self._record_audit(
+                chat_id=chat_id,
+                decision="deny",
+                action="error",
+                tool_name=tool_name,
+                target=display_cmd,
+                cwd=cwd,
+                bypass_sandbox=bypass_sandbox,
+                allow_key=allow_key,
+                reason=reason,
+            )
+            return {"decision": "deny", "reason": reason}
+
+        request_id = secrets.token_hex(6)
+        future: asyncio.Future[dict[str, str]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        pending = PendingApproval(
+            request_id=request_id,
+            chat_id=chat_id,
+            command=display_cmd,
+            cwd=cwd,
+            bypass_sandbox=bypass_sandbox,
+            allow_key=allow_key,
+            future=future,
+            created_at=time.monotonic(),
+            tool_name=tool_name,
+            flag_reason=flag_reason,
+        )
+        self.pending_approvals[request_id] = pending
+
+        html_body, markup = self._build_pending_card(
+            request_id=request_id,
+            card_title=card_title,
+            cwd=cwd,
+            flag_reason=flag_reason,
+            summary=summary,
+            bypass_sandbox=bypass_sandbox,
+            display_cmd=display_cmd,
+            allow_key=allow_key,
+        )
 
         try:
-            pending.message = await _send_prompt_card()
+            pending.message = await self._send_prompt_card(
+                chat_id=chat_id,
+                html_body=html_body,
+                markup=markup,
+                future=future,
+                cwd=cwd,
+                flag_reason=flag_reason,
+                display_cmd=display_cmd,
+            )
             if pending.message is None and future.done():
                 return future.result()
             mid = getattr(pending.message, "message_id", None)
@@ -673,59 +800,9 @@ class ApprovalBridge:
                 request_id=request_id,
                 reason=reason,
             )
-            return {
-                "decision": "deny",
-                "reason": reason,
-            }
+            return {"decision": "deny", "reason": reason}
 
-        try:
-            return await asyncio.wait_for(future, timeout=self.approval_timeout)
-        except asyncio.TimeoutError:
-            self.pending_approvals.pop(request_id, None)
-            if pending.message is not None:
-                try:
-                    await pending.message.edit_text(
-                        self._render_resolved_card(
-                            "⏱️ 已超时 · 自动拒绝",
-                            cwd=cwd,
-                            flag_reason=flag_reason,
-                            command=display_cmd,
-                        ),
-                        parse_mode=ParseMode.HTML,
-                        reply_markup=None,
-                    )
-                except TelegramError:
-                    pass
-            reason = "Telegram approval timed out."
-            self._record_audit(
-                chat_id=chat_id,
-                decision="deny",
-                action="timeout",
-                tool_name=tool_name,
-                target=display_cmd,
-                cwd=cwd,
-                bypass_sandbox=bypass_sandbox,
-                allow_key=allow_key,
-                request_id=request_id,
-                reason=reason,
-            )
-            return {"decision": "deny", "reason": reason}
-        except asyncio.CancelledError:
-            self.pending_approvals.pop(request_id, None)
-            reason = "Approval request cancelled."
-            self._record_audit(
-                chat_id=chat_id,
-                decision="deny",
-                action="cancelled",
-                tool_name=tool_name,
-                target=display_cmd,
-                cwd=cwd,
-                bypass_sandbox=bypass_sandbox,
-                allow_key=allow_key,
-                request_id=request_id,
-                reason=reason,
-            )
-            return {"decision": "deny", "reason": reason}
+        return await self._await_approval_decision(pending=pending, future=future)
 
     async def handle_callback(
         self, update: Update, is_allowed: Callable[[Update], bool]

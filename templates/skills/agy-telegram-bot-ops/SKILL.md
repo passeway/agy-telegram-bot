@@ -9,9 +9,10 @@ description: >-
 
 ## Architecture Map
 
-- `bot.py`: Core config assembly, turn execution loop, hot `/restart`, and handler registration.
-- `handlers/commands.py` & `handlers/messaging.py`: Telegram slash command/panel callbacks, safe HTML/Markdown transport, reply quotes, busy prompt queue, and media group aggregation.
+- `bot.py`: Core config assembly, hot `/restart`, and handler registration.
+- `handlers/commands.py`, `handlers/config_commands.py` & `handlers/messaging.py`: Telegram slash command/panel callbacks (session/status vs model/effort/agent/settings), safe HTML/Markdown transport, reply quotes, busy prompt queue, and media group aggregation.
 - `services/session_service.py`: Persistent `agy` session lifecycle, prewarming, idle hibernation, and `agy` subcommand telemetry queries.
+- `services/turn_runner.py`: Core persistent-session turn loop, streaming progress updates, compact/EOF/overflow result formatting (`TurnRunnerMixin`).
 - `services/redelivery.py`: Chunk-safe, `RetryAfter`-aware undelivered final reply recovery queue (`RedeliveryMixin`, `PartialReplyDeliveryError`).
 - `services/security_policy.py`: Declarative security policy resolution and monotonic hot-restart freeze enforcement.
 - `ui/cards.py`: Telegram HTML dashboard, model/effort/agent pickers, settings, resume, and restart card builders.

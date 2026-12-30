@@ -200,12 +200,14 @@ agy-tg audit -n 20      # 查看最近审批记录（支持 --decision allow|den
 agy-telegram-bot/
 ├── install.sh                    # 全自动一键安装与无损升级脚本
 ├── install-service.sh            # systemd 服务、钩子、agy-tg 与模板部署脚本
-├── bot.py                        # 核心装配、轮次执行主循环、热重启与路由注册
+├── bot.py                        # 核心装配、热重启与路由注册
 ├── handlers/
-│   ├── commands.py               # 斜杠命令与交互卡片回调处理
+│   ├── commands.py               # 会话/状态/记忆/额度/目录/恢复命令与回调
+│   ├── config_commands.py        # 模型/推理强度/Agent/权限/沙箱/设置面板命令与回调
 │   └── messaging.py              # 安全收发、排队、引用追问与媒体组聚合
 ├── services/
 │   ├── session_service.py        # 常驻 agy 会话管理、预热、空闲休眠与子命令遥测
+│   ├── turn_runner.py            # 轮次执行主循环、流式进度更新、压缩与结果收尾
 │   ├── redelivery.py             # 分段防重复补发与 RetryAfter 限流恢复
 │   └── security_policy.py        # 声明式安全策略与热重启单向冻结
 ├── telemetry/
