@@ -1,8 +1,8 @@
 # Antigravity (`agy`) Telegram Controller
 
-> **v1.4.1** · 将官方 **Google Antigravity CLI (`agy`)** 的完整终端工作流搬进个人 Telegram 私聊窗口。
+> **v1.4.2** · 将官方 **Google Antigravity CLI (`agy`)** 的完整终端工作流搬进个人 Telegram 私聊窗口。
 
-[![Version](https://img.shields.io/badge/version-v1.4.1-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v1.4.2-blue.svg)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B-brightgreen.svg)](requirements.txt)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 

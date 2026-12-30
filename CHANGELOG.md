@@ -2,6 +2,18 @@
 
 All notable changes to `agy-telegram-bot` are documented in this file.
 
+## [v1.4.2] - 2026-12-30
+
+### 一键部署、文档重构与卡片体验升级
+- **全自动一键安装脚本（`install.sh`）**：支持 `curl | bash` 通过 `/dev/tty` 交互配置或环境变量无交互部署，自动拉取/无损更新代码、创建 `.venv`、保护已有 `.env` 并衔接 `install-service.sh`；全面重构 `README.md`（补充四模式对比矩阵、分组命令/配置表与架构树）。
+- **审批卡片全等宽齐边与视觉统一**：统一待审批与已处理卡片为 `▎` + `<blockquote>` + 行内等宽 `<code>`（消除 Telegram Desktop 下 `<pre>` 越界撑破气泡宽度的问题），配合标题后可折行等宽占位符实现任意命令长度与普通回复气泡像素级右边缘齐平，并精简“本会话放行”重复行与保留一键复制。
+
+### 模块化重构与可靠性/网络加固
+- **核心模块瘦身与 0 告警测试**：从 `bot.py` 抽离轮次主循环至 `services/turn_runner.py`（`TurnRunnerMixin`），从 `handlers/commands.py` 拆分配置面板至 `handlers/config_commands.py`（`ConfigCommandsMixin`），并将 `ApprovalBridge.request_telegram_approval()` 拆解为 4 个职责单一的辅助方法（全仓模块均 `< 915` 行）；启用 `PTB_TIMEDELTA=1` 彻底清零 `PTBDeprecationWarning`。
+- **深度安全与可靠性加固**：`auto + sandbox` 下封堵通过 `run_command` 读写 `.env`/`hooks.json`/`approval_*`/自定义 `AGY_AUDIT_LOG`/启动器/`.ssh`/`.bashrc` 等敏感路径的旁路（且禁止此类命令加入会话白名单）；`ApprovalBridge` 增加按聊天串行发卡、取消前防幽灵卡片、HTML 预算截断、瞬时超时重试与严格 `400` 校验；后台审批巡检阈值动态跟随 `APPROVAL_TIMEOUT_SECONDS + 60s`；修复 `install-service.sh` 非 root 部署 `uploads/` 属主、`safe_reply_md` 连续 429 放大、`resume:set:` 会话 ID 校验与部分分段补发残留旧过渡消息。
+- **Telegram 网络超时与热重启容错**：将 `ApplicationBuilder` HTTP / Polling 超时从默认 `5s/1s` 放宽至 `15s/30s/30s/10s`，注册全局 `_on_error` 降噪瞬时 `TimedOut`/`NetworkError` 日志，并确保 `/restart` 初始通知偶发超时时仍照常完成热重载。
+- 自动化单元测试扩充至 **134 项（0 告警）**。
+
 ## [v1.4.1] - 2026-12-28
 
 ### `agy 1.6.4` 适配与审批体验升级
@@ -9,13 +21,11 @@ All notable changes to `agy-telegram-bot` are documented in this file.
 - **对齐官方 `auto` 体验与 Bot 业务代码本会话放行**：在 `auto` 且开启 `--sandbox` 模式下，沙箱内 `run_command` 交还官方 `auto + sandbox` 自动执行（出沙箱 `BypassSandbox`、关闭沙箱、高风险/MCP 工具与敏感路径仍强制审批）；受控文件细分为安全核心/凭据（`critical`，始终单次确认，含软链防降级）与 Bot 业务代码（`bot_code`，首次修改可点「✅ 本会话允许改业务代码」一次放行）。
 - **推理强度与自定义 Agent 适配**：`/model` 与 `/effort` 按钮补齐 `xhigh`（极限）与 `none`（关闭思考）对称档位；新增 `/agent [名称|default]` 与 `AGY_AGENT` 配置，支持解析 `agy agents`、内联按钮切换并透传 `--agent`（附参数注入校验）。
 - **模板与权限同步**：同步仓库参考模板 `hooks.json` 至 `v1.4` 统一 `"matcher": "*"` fail-closed 契约；收紧 `tests/` 目录权限至 `750` 并在 `install-service.sh` 纳入 `go-w` 保护。
-- **一键安装脚本与文档重构**：新增 `install.sh` 全自动一键安装与无损升级脚本（支持 `curl | bash` 通过 `/dev/tty` 交互配置或环境变量无交互部署，自动拉取/更新代码、创建 `.venv`、保护已有 `.env` 并衔接 `install-service.sh`）；全面重构 `README.md`（补充四模式对比矩阵、分组命令/配置表与架构树）。
 
 ### 架构精简与补发可靠性修复
 - **分段防重复补发与限流恢复**：将未送达回复补发抽离至 `services/redelivery.py`（`RedeliveryMixin`），为 `_send_direct_md` 增加 `RetryAfter`（兼容 `timedelta`）重试，并引入 `PartialReplyDeliveryError` 仅将剩余未发出的分段重新入队，杜绝长消息中途失败导致前段重复发送；`/restart` 前自动尝试快速冲洗未送达缓冲。
 - **声明式热重启安全冻结**：抽离 `services/security_policy.py`，将全部 10 项热重启防降级/防提权规则收敛为单一声明式配置表，显著精简 `bot.py` 并降低遗漏风险。
-- **深度安全与可靠性加固**：`auto + sandbox` 下封堵通过 `run_command` 读写 `.env`/`hooks.json`/`approval_*`/自定义 `AGY_AUDIT_LOG`/启动器/`.ssh`/`.bashrc` 等敏感路径的旁路（且禁止此类命令加入会话白名单）；`ApprovalBridge` 增加按聊天串行发卡、取消前防幽灵卡片、HTML 预算截断、瞬时超时重试与严格 `400` 校验；后台审批巡检阈值动态跟随 `APPROVAL_TIMEOUT_SECONDS + 60s`；修复 `install-service.sh` 非 root 部署 `uploads/` 属主、`safe_reply_md` 连续 429 放大、`resume:set:` 会话 ID 校验与 `README.md` 管道环境变量顺序；补全异步任务排空与 `.env` 可选配置自检。
-- 自动化单元测试扩充至 **134 项**。
+- 自动化单元测试扩充至 **131 项**。
 
 ## [v1.4.0] - 2026-12-08
 
