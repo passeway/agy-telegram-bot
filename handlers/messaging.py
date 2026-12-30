@@ -263,7 +263,11 @@ class MessagingMixin:
         if status_msg is not None and isinstance(chat_id, int):
             if self._is_above_approval_card(chat_id, status_msg):
                 old_msg = status_msg
-                await _send_chunks_from(0)
+                try:
+                    await _send_chunks_from(0)
+                except PartialReplyDeliveryError:
+                    await self._retire_old_status_msg(old_msg)
+                    raise
                 await self._retire_old_status_msg(old_msg)
                 return
         if status_msg is None:
