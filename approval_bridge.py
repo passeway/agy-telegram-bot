@@ -220,7 +220,7 @@ class ApprovalBridge:
         lines = [f"▎<b>{_h(header)}</b>{_CARD_WIDTH_SPACER}"]
         if meta_lines:
             lines.append("<blockquote>" + "\n".join(meta_lines) + "</blockquote>")
-        lines.append(f"\n<pre><code>{clipped_html}</code></pre>")
+        lines.append(f"\n<code>{clipped_html}</code>")
         return "\n".join(lines)
 
     async def cancel_for_chat(
@@ -526,7 +526,7 @@ class ApprovalBridge:
         if meta_lines:
             lines.append("<blockquote>" + "\n".join(meta_lines) + "</blockquote>")
         clipped_html = _clip_for_html_pre(display_cmd[:1500], 2800)
-        lines.append(f"\n<pre><code>{clipped_html}</code></pre>")
+        lines.append(f"\n<code>{clipped_html}</code>")
         if len(display_cmd) > 1500:
             lines.append(
                 f"\n⚠️ <b>命令过长已截断</b><i>（仅展示前 1500 / {len(display_cmd)} 字符，请谨慎授权）</i>"

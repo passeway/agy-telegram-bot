@@ -967,7 +967,8 @@ class TestV141Upgrades(unittest.TestCase):
             )
             self.assertEqual(len(sent_texts), 1)
             self.assertLessEqual(len(sent_texts[0]), 4096)
-            self.assertEqual(sent_texts[0].count("<pre><code>"), sent_texts[0].count("</code></pre>"))
+            self.assertEqual(sent_texts[0].count("<code>"), sent_texts[0].count("</code>"))
+            self.assertNotIn("<pre>", sent_texts[0])
 
             # 3b. Request cancelled while queued behind _send_locks never sends a ghost card
             send_calls = [0]
@@ -1029,7 +1030,7 @@ class TestV141Upgrades(unittest.TestCase):
             bot._restart_session_bg.assert_not_awaited()
             q_bad.answer.assert_awaited_with("无效的会话 ID", show_alert=True)
 
-            # 6. Resolved & pending approval cards use full-width spacer without polluting <pre>
+            # 6. Resolved & pending approval cards use full-width spacer and inline <code> (no <pre> width overflow)
             resolved_html = ApprovalBridge._render_resolved_card(
                 "✅ 已授权 · 本次执行",
                 cwd="/root",
@@ -1038,7 +1039,8 @@ class TestV141Upgrades(unittest.TestCase):
             )
             self.assertIn("▎<b>✅ 已授权 · 本次执行</b>\u2800", resolved_html)
             self.assertIn("<blockquote>目录  <code>/root</code>  ·  原因  <i>命中受控敏感/安全核心路径（仅限单次授权）</i></blockquote>", resolved_html)
-            self.assertIn("<pre><code>[edit_file] /root/agy-telegram-bot/approval_hook.py</code></pre>", resolved_html)
+            self.assertIn("\n<code>[edit_file] /root/agy-telegram-bot/approval_hook.py</code>", resolved_html)
+            self.assertNotIn("<pre>", resolved_html)
             pending_html, _ = ApprovalBridge(allowed_users={42})._build_pending_card(
                 request_id="abc123",
                 card_title="▎<b>请求授权执行命令</b>",
@@ -1050,7 +1052,8 @@ class TestV141Upgrades(unittest.TestCase):
                 allow_key="git",
             )
             self.assertIn("▎<b>请求授权执行命令</b>\u2800", pending_html)
-            self.assertIn("<pre><code>git status</code></pre>", pending_html)
+            self.assertIn("\n<code>git status</code>", pending_html)
+            self.assertNotIn("<pre>", pending_html)
 
         asyncio.run(_run())
 
