@@ -191,6 +191,35 @@ class ApprovalBridge:
                 cleaned += 1
         return cleaned
 
+    @staticmethod
+    def _render_resolved_card(
+        header: str,
+        *,
+        cwd: str,
+        flag_reason: str,
+        command: str,
+        extra_note: str = "",
+    ) -> str:
+        """Render a uniform-width structured HTML card for resolved/cancelled/timed-out approvals."""
+        meta_parts: list[str] = []
+        if cwd:
+            meta_parts.append(f"目录  <code>{_h(cwd)}</code>")
+        if flag_reason:
+            meta_parts.append(f"原因  <i>{_h(flag_reason)}</i>")
+        elif extra_note:
+            meta_parts.append(f"<i>{_h(extra_note)}</i>")
+        meta_lines: list[str] = []
+        if meta_parts:
+            meta_lines.append("  ·  ".join(meta_parts))
+        if extra_note and flag_reason:
+            meta_lines.append(f"<i>{_h(extra_note)}</i>")
+        clipped_html = _clip_for_html_pre(command[:1500], 2800)
+        lines = [f"▎<b>{_h(header)}</b>"]
+        if meta_lines:
+            lines.append("\n<blockquote>" + "\n".join(meta_lines) + "</blockquote>")
+        lines.append(f"\n<pre><code>{clipped_html}</code></pre>")
+        return "\n".join(lines)
+
     async def cancel_for_chat(
         self, chat_id: int, reason: str = "任务已取消，授权请求作废"
     ) -> None:
@@ -215,8 +244,13 @@ class ApprovalBridge:
             if pending.message is not None:
                 try:
                     await pending.message.edit_text(
-                        f"<b>🛑 {_h(reason)}</b>\n"
-                        f"<pre><code>{_h(pending.command[:1000])}</code></pre>",
+                        self._render_resolved_card(
+                            "🛑 已取消 · 请求作废",
+                            cwd=pending.cwd,
+                            flag_reason=pending.flag_reason,
+                            command=pending.command,
+                            extra_note=reason,
+                        ),
                         parse_mode=ParseMode.HTML,
                         reply_markup=None,
                     )
@@ -503,16 +537,21 @@ class ApprovalBridge:
             future=future,
             created_at=time.monotonic(),
             tool_name=tool_name,
+            flag_reason=flag_reason,
         )
         self.pending_approvals[request_id] = pending
 
         meta_lines: list[str] = []
-        if cwd:
+        if cwd and flag_reason:
+            meta_lines.append(
+                f"目录  <code>{_h(cwd)}</code>  ·  原因  <i>{_h(flag_reason)}</i>"
+            )
+        elif cwd:
             meta_lines.append(f"目录  <code>{_h(cwd)}</code>")
-        if flag_reason:
+        elif flag_reason:
             meta_lines.append(f"原因  <i>{_h(flag_reason)}</i>")
         if summary:
-            meta_lines.append(f"<i>说明: {_h(summary)}</i>")
+            meta_lines.append(f"说明  <i>{_h(summary)}</i>")
         if bypass_sandbox:
             meta_lines.append("⚠️ <b>请求在沙箱外运行 (BypassSandbox)</b>")
 
@@ -605,8 +644,13 @@ class ApprovalBridge:
                 ) or "任务已取消，授权请求作废"
                 try:
                     await pending.message.edit_text(
-                        f"<b>🛑 {_h(cancel_reason)}</b>\n"
-                        f"<pre><code>{_h(display_cmd[:1000])}</code></pre>",
+                        self._render_resolved_card(
+                            "🛑 已取消 · 请求作废",
+                            cwd=cwd,
+                            flag_reason=flag_reason,
+                            command=display_cmd,
+                            extra_note=cancel_reason,
+                        ),
                         parse_mode=ParseMode.HTML,
                         reply_markup=None,
                     )
@@ -641,8 +685,12 @@ class ApprovalBridge:
             if pending.message is not None:
                 try:
                     await pending.message.edit_text(
-                        "<b>⏱️ 授权已超时（已自动拒绝）</b>\n"
-                        f"<pre><code>{_h(display_cmd[:1500])}</code></pre>",
+                        self._render_resolved_card(
+                            "⏱️ 已超时 · 自动拒绝",
+                            cwd=cwd,
+                            flag_reason=flag_reason,
+                            command=display_cmd,
+                        ),
                         parse_mode=ParseMode.HTML,
                         reply_markup=None,
                     )
@@ -710,6 +758,7 @@ class ApprovalBridge:
             await query.answer("会话不匹配", show_alert=True)
             return
 
+        extra_note = ""
         if action == "once":
             logger.info(
                 "Approval callback triggered: action=once, request_id=%s, chat_id=%s",
@@ -721,18 +770,20 @@ class ApprovalBridge:
                 "reason": "Approved once by user in Telegram.",
             }
             toast = "已授权本次执行"
-            header = "✅ 已授权本次执行"
+            header = "✅ 已授权 · 本次执行"
         elif action == "session":
             if pending.allow_key == BOT_CODE_SESSION_ALLOW_KEY:
                 self.session_allowed_cmds[pending.chat_id].add(pending.allow_key)
-                header = "✅ 已授权（本会话自动放行改 Bot 业务代码）"
+                header = "✅ 已授权 · 本会话放行"
+                extra_note = "本会话自动放行改 Bot 业务代码"
                 toast = "本会话已放行改 Bot 业务代码"
             elif pending.allow_key:
                 self.session_allowed_cmds[pending.chat_id].add(pending.allow_key)
-                header = f"✅ 已授权（本会话自动放行: {pending.allow_key}）"
+                header = "✅ 已授权 · 本会话放行"
+                extra_note = f"本会话自动放行: {pending.allow_key}"
                 toast = f"本会话已放行 {pending.allow_key}"
             else:
-                header = "✅ 已授权本次执行"
+                header = "✅ 已授权 · 本次执行"
                 toast = "已授权本次执行"
             decision = {
                 "decision": "allow",
@@ -744,7 +795,7 @@ class ApprovalBridge:
                 "reason": "Denied by user in Telegram.",
             }
             toast = "已拒绝执行"
-            header = "❌ 已拒绝执行"
+            header = "❌ 已拒绝 · 本次操作"
 
         actor = update.effective_user
         actor_id = actor.id if actor else None
@@ -765,13 +816,16 @@ class ApprovalBridge:
         pending.future.set_result(decision)
         await query.answer(toast)
 
-        detail_lines = [f"▎<b>{_h(header)}</b>"]
-        if pending.cwd:
-            detail_lines.append(f"\n· 目录  <code>{_h(pending.cwd)}</code>")
-        detail_lines.append(f"\n<pre><code>{_h(pending.command[:1500])}</code></pre>")
+        resolved_html = self._render_resolved_card(
+            header,
+            cwd=pending.cwd,
+            flag_reason=pending.flag_reason,
+            command=pending.command,
+            extra_note=extra_note,
+        )
         try:
             await query.edit_message_text(
-                "\n".join(detail_lines),
+                resolved_html,
                 parse_mode=ParseMode.HTML,
                 reply_markup=None,
             )

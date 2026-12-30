@@ -163,6 +163,7 @@ class PendingApproval:
     message: Any = None
     created_at: float = 0.0
     tool_name: str = "run_command"
+    flag_reason: str = ""
 
 
 class BotStateStore:
