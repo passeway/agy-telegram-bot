@@ -12,7 +12,7 @@ import unittest
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from telegram.error import RetryAfter, TelegramError
 
@@ -1054,6 +1054,37 @@ class TestV141Upgrades(unittest.TestCase):
             self.assertIn("▎<b>请求授权执行命令</b>\u2800", pending_html)
             self.assertIn("\n<code>git status</code>", pending_html)
             self.assertNotIn("<pre>", pending_html)
+
+            # 7. cmd_restart still proceeds if initial restarting card hits transient TimedOut
+            from telegram.error import NetworkError, TimedOut
+
+            bot._preflight_syntax_check = lambda: None  # type: ignore[method-assign]
+            app_stub = SimpleNamespace(stop_running=MagicMock())
+            upd_restart = SimpleNamespace(
+                effective_user=SimpleNamespace(id=42, username="owner"),
+                effective_chat=SimpleNamespace(id=42, type="private"),
+                effective_message=SimpleNamespace(
+                    reply_text=AsyncMock(side_effect=TimedOut())
+                ),
+            )
+            bot._restart_requested = False
+            await bot.cmd_restart(
+                upd_restart, SimpleNamespace(args=[], application=app_stub)
+            )
+            self.assertTrue(bot._restart_requested)
+            app_stub.stop_running.assert_called_once()
+
+            # 8. _on_error logs transient TimedOut/NetworkError concisely without traceback
+            with self.assertLogs("agy-telegram-bot", level="WARNING") as cm:
+                await bot._on_error(None, SimpleNamespace(error=TimedOut()))
+                await bot._on_error(None, SimpleNamespace(error=NetworkError("reset")))
+            self.assertEqual(len(cm.records), 2)
+            self.assertIsNone(cm.records[0].exc_info)
+            self.assertIsNone(cm.records[1].exc_info)
+
+            # 9. _build_application configures relaxed HTTP timeouts and registers error handler
+            built_app = bot._build_application()
+            self.assertIn(bot._on_error, built_app.error_handlers)
 
         asyncio.run(_run())
 

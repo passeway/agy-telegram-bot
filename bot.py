@@ -26,7 +26,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -467,11 +467,16 @@ class AgyTelegramBot(
             with suppress(asyncio.TimeoutError, Exception):
                 await asyncio.wait_for(self._flush_all_undelivered_replies(), timeout=3.0)
 
-        msg = await update.effective_message.reply_text(
-            self._build_restarting_card(),
-            parse_mode=ParseMode.HTML,
-        )
-        self._begin_restart(chat_id, msg.message_id, context.application)
+        msg_id: int | None = None
+        try:
+            msg = await update.effective_message.reply_text(
+                self._build_restarting_card(),
+                parse_mode=ParseMode.HTML,
+            )
+            msg_id = msg.message_id
+        except TelegramError as exc:
+            logger.warning("Failed to send restarting card before hot reload: %s", exc)
+        self._begin_restart(chat_id, msg_id, context.application)
 
     async def _post_init(self, app: Application) -> None:
         """Start local approval bridge, run startup self-checks, and register bot commands."""
@@ -614,11 +619,29 @@ class AgyTelegramBot(
         for chat_id in list(self.sessions.keys()):
             await self._close_session(chat_id)
 
-    def run(self) -> None:
+    async def _on_error(
+        self, update: object, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Log transient Telegram network jitter concisely without full traceback spam."""
+        err = context.error
+        if isinstance(err, (TimedOut, NetworkError)):
+            logger.warning("Transient Telegram network error: %s", err)
+            return
+        logger.error("Unhandled Telegram handler error: %s", err, exc_info=err)
+
+    def _build_application(self) -> Application:
         builder = (
             ApplicationBuilder()
             .token(self.token)
             .concurrent_updates(True)
+            .connect_timeout(15.0)
+            .read_timeout(30.0)
+            .write_timeout(30.0)
+            .pool_timeout(10.0)
+            .get_updates_connect_timeout(15.0)
+            .get_updates_read_timeout(30.0)
+            .get_updates_write_timeout(30.0)
+            .get_updates_pool_timeout(10.0)
             .post_init(self._post_init)
             .post_shutdown(self._post_shutdown)
         )
@@ -627,6 +650,11 @@ class AgyTelegramBot(
             builder = builder.proxy(self.proxy_url).get_updates_proxy(self.proxy_url)
 
         app = builder.build()
+        app.add_error_handler(self._on_error)
+        return app
+
+    def run(self) -> None:
+        app = self._build_application()
         app.add_handler(CommandHandler("start", self.cmd_start))
         app.add_handler(CommandHandler("help", self.cmd_start))
         app.add_handler(CommandHandler("new", self.cmd_new))
