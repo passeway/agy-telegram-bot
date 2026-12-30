@@ -35,6 +35,9 @@ from session_runtime import PendingApproval
 logger = logging.getLogger("agy-telegram-bot")
 
 BOT_CODE_SESSION_ALLOW_KEY = "edit:bot-code"
+# Breakable invisible Braille-blank spacer appended after the card title so every
+# Telegram approval bubble stretches to the client's full max width without polluting <pre>.
+_CARD_WIDTH_SPACER = "\u2800\u200b" * 42
 
 
 class ApprovalBridge:
@@ -214,9 +217,9 @@ class ApprovalBridge:
         if extra_note and flag_reason:
             meta_lines.append(f"<i>{_h(extra_note)}</i>")
         clipped_html = _clip_for_html_pre(command[:1500], 2800)
-        lines = [f"▎<b>{_h(header)}</b>"]
+        lines = [f"▎<b>{_h(header)}</b>{_CARD_WIDTH_SPACER}"]
         if meta_lines:
-            lines.append("\n<blockquote>" + "\n".join(meta_lines) + "</blockquote>")
+            lines.append("<blockquote>" + "\n".join(meta_lines) + "</blockquote>")
         lines.append(f"\n<pre><code>{clipped_html}</code></pre>")
         return "\n".join(lines)
 
@@ -519,9 +522,9 @@ class ApprovalBridge:
         if bypass_sandbox:
             meta_lines.append("⚠️ <b>请求在沙箱外运行 (BypassSandbox)</b>")
 
-        lines = [card_title]
+        lines = [f"{card_title}{_CARD_WIDTH_SPACER}"]
         if meta_lines:
-            lines.append("\n<blockquote>" + "\n".join(meta_lines) + "</blockquote>")
+            lines.append("<blockquote>" + "\n".join(meta_lines) + "</blockquote>")
         clipped_html = _clip_for_html_pre(display_cmd[:1500], 2800)
         lines.append(f"\n<pre><code>{clipped_html}</code></pre>")
         if len(display_cmd) > 1500:
@@ -852,12 +855,15 @@ class ApprovalBridge:
             if pending.allow_key == BOT_CODE_SESSION_ALLOW_KEY:
                 self.session_allowed_cmds[pending.chat_id].add(pending.allow_key)
                 header = "✅ 已授权 · 本会话放行"
-                extra_note = "本会话自动放行改 Bot 业务代码"
                 toast = "本会话已放行改 Bot 业务代码"
             elif pending.allow_key:
                 self.session_allowed_cmds[pending.chat_id].add(pending.allow_key)
-                header = "✅ 已授权 · 本会话放行"
-                extra_note = f"本会话自动放行: {pending.allow_key}"
+                short_key = (
+                    pending.allow_key[:18] + "…"
+                    if len(pending.allow_key) > 19
+                    else pending.allow_key
+                )
+                header = f"✅ 已授权 · 本会话放行 {short_key}"
                 toast = f"本会话已放行 {pending.allow_key}"
             else:
                 header = "✅ 已授权 · 本次执行"

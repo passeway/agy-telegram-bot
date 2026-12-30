@@ -1029,16 +1029,28 @@ class TestV141Upgrades(unittest.TestCase):
             bot._restart_session_bg.assert_not_awaited()
             q_bad.answer.assert_awaited_with("无效的会话 ID", show_alert=True)
 
-            # 6. Resolved approval cards use unified `▎` + `<blockquote>` layout with reason preserved
+            # 6. Resolved & pending approval cards use full-width spacer without polluting <pre>
             resolved_html = ApprovalBridge._render_resolved_card(
                 "✅ 已授权 · 本次执行",
                 cwd="/root",
                 flag_reason="命中受控敏感/安全核心路径（仅限单次授权）",
                 command="[edit_file] /root/agy-telegram-bot/approval_hook.py",
             )
-            self.assertIn("▎<b>✅ 已授权 · 本次执行</b>", resolved_html)
+            self.assertIn("▎<b>✅ 已授权 · 本次执行</b>\u2800", resolved_html)
             self.assertIn("<blockquote>目录  <code>/root</code>  ·  原因  <i>命中受控敏感/安全核心路径（仅限单次授权）</i></blockquote>", resolved_html)
             self.assertIn("<pre><code>[edit_file] /root/agy-telegram-bot/approval_hook.py</code></pre>", resolved_html)
+            pending_html, _ = ApprovalBridge(allowed_users={42})._build_pending_card(
+                request_id="abc123",
+                card_title="▎<b>请求授权执行命令</b>",
+                cwd="/root",
+                flag_reason="需要人工确认",
+                summary="",
+                bypass_sandbox=False,
+                display_cmd="git status",
+                allow_key="git",
+            )
+            self.assertIn("▎<b>请求授权执行命令</b>\u2800", pending_html)
+            self.assertIn("<pre><code>git status</code></pre>", pending_html)
 
         asyncio.run(_run())
 
