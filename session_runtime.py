@@ -502,3 +502,5 @@ class PersistentSession:
                     pass
         if not self.stderr_task.done():
             self.stderr_task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await self.stderr_task

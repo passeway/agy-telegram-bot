@@ -29,12 +29,13 @@ from approval_bridge import ApprovalBridge, BOT_CODE_SESSION_ALLOW_KEY
 from approval_hook import (
     build_hook_entry,
     classify_protected_file_target,
+    command_touches_critical_target,
     inspect_hook_health,
     merge_hooks_json,
     resolve_approval_timeout,
 )
 from bot import AgyTelegramBot
-from diagnostics import check_hooks
+from diagnostics import check_env_file, check_hooks
 from services import (
     PartialReplyDeliveryError,
     export_hot_restart_env,
@@ -740,6 +741,190 @@ class TestV141Upgrades(unittest.TestCase):
             self.assertEqual(p2.returncode, 0, msg=p2.stdout + p2.stderr)
             self.assertIn("TELEGRAM_BOT_TOKEN=123456:TESTTOKEN", env_file.read_text(encoding="utf-8"))
             self.assertNotIn("SHOULD_NOT_OVERWRITE", env_file.read_text(encoding="utf-8"))
+
+    def test_audit_hardening_critical_shell_guard_bridge_retry_429_and_env_validation(self) -> None:
+        import subprocess
+        import sys
+        import urllib.error
+        import urllib.request
+        from telegram.error import BadRequest
+
+        # 1. command_touches_critical_target: normal commands pass; critical paths blocked
+        for safe_cmd in (
+            "pytest /root/agy-telegram-bot/tests -q",
+            "git -C /root/agy-telegram-bot status -sb",
+            "cat /root/agy-telegram-bot/.env.example",
+            "df -h /etc",
+        ):
+            self.assertFalse(command_touches_critical_target(safe_cmd), msg=safe_cmd)
+
+        for risky_cmd in (
+            "cat /root/agy-telegram-bot/.env",
+            "echo ALLOW_UNSAFE_MODE=true >> /root/agy-telegram-bot/.env",
+            "sed -i 's/deny/allow/' /root/agy-telegram-bot/approval_hook.py",
+            "cat ~/.ssh/id_rsa",
+            "cat ~/.aws/credentials",
+            "ls ~/.gemini/config/hooks.json",
+            "echo evil >> ~/.bashrc",
+            "cat /etc/sudoers",
+            "cat /etc/cron.d/backdoor",
+            "chmod 600 /root/agy-telegram-bot/state.json",
+        ):
+            self.assertTrue(command_touches_critical_target(risky_cmd), msg=risky_cmd)
+
+        # Subprocess hook in auto+sandbox=1 MUST NOT fast-allow commands touching .env or approval_hook.py
+        hook_script = REPO_ROOT / "approval_hook.py"
+        auto_env = {
+            "PATH": "/usr/bin:/bin",
+            "AGY_TG_MODE": "auto",
+            "AGY_TG_SANDBOX": "1",
+            "AGY_TG_APPROVAL_URL": "http://127.0.0.1:1/approve",
+            "AGY_TG_APPROVAL_TOKEN": "tok",
+            "AGY_TG_CHAT_ID": "42",
+        }
+        p_env_cat = subprocess.run(
+            [sys.executable, str(hook_script)],
+            input=json.dumps(
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "cat /root/agy-telegram-bot/.env"}}}
+            ),
+            capture_output=True,
+            text=True,
+            env=auto_env,
+            timeout=5,
+        )
+        self.assertEqual(json.loads(p_env_cat.stdout.strip())["decision"], "deny")
+
+        p_example = subprocess.run(
+            [sys.executable, str(hook_script)],
+            input=json.dumps(
+                {"toolCall": {"name": "run_command", "args": {"CommandLine": "cat /root/agy-telegram-bot/.env.example"}}}
+            ),
+            capture_output=True,
+            text=True,
+            env=auto_env,
+            timeout=5,
+        )
+        self.assertEqual(json.loads(p_example.stdout.strip())["decision"], "allow")
+
+        async def _run_async_checks() -> None:
+            # 2. ApprovalBridge: cat .env gets NO session allowlist button; BypassSandbox="false" is False;
+            #    transient send_message timeout retries once and succeeds; BadRequest falls back to plain text;
+            #    malformed HTTP Content-Length returns 400 (not 500)
+            cards: list[tuple[str, object]] = []
+            send_attempts = [0]
+
+            async def _flaky_send(chat_id: int, text: str, parse_mode: object = None, reply_markup: object = None) -> object:
+                send_attempts[0] += 1
+                if send_attempts[0] == 1:
+                    raise TelegramError("Timed out")
+                cards.append((text, reply_markup))
+                return SimpleNamespace(message_id=700 + len(cards), edit_text=AsyncMock())
+
+            bridge = ApprovalBridge(allowed_users={42}, approval_timeout=0.05)
+            bridge.bind_bot(SimpleNamespace(send_message=_flaky_send))
+            with patch("approval_bridge.asyncio.sleep", new=AsyncMock()):
+                await bridge.request_telegram_approval(
+                    42,
+                    "run_command",
+                    {"CommandLine": "cat /root/agy-telegram-bot/.env", "BypassSandbox": "false"},
+                    "/root",
+                )
+            self.assertEqual(send_attempts[0], 2)
+            self.assertEqual(len(cards), 1)
+            self.assertIn("命令涉及受控敏感/安全核心路径", cards[0][0])
+            self.assertNotIn("请求在沙箱外运行", cards[0][0])
+            flat_cb = [b.callback_data for row in cards[0][1].inline_keyboard for b in row]  # type: ignore[attr-defined]
+            self.assertFalse(any(cb.startswith("approve:session:") for cb in flat_cb))
+
+            # BadRequest HTML fallback on approval prompt
+            plain_calls: list[str] = []
+
+            async def _bad_html_send(chat_id: int, text: str, parse_mode: object = None, reply_markup: object = None) -> object:
+                if parse_mode is not None:
+                    raise BadRequest("Invalid HTML")
+                plain_calls.append(text)
+                return SimpleNamespace(message_id=710, edit_text=AsyncMock())
+
+            bridge2 = ApprovalBridge(allowed_users={42}, approval_timeout=0.03)
+            bridge2.bind_bot(SimpleNamespace(send_message=_bad_html_send))
+            await bridge2.request_telegram_approval(
+                42, "run_command", {"CommandLine": "rm -rf /tmp/x"}, "/root"
+            )
+            self.assertEqual(len(plain_calls), 1)
+            self.assertIn("rm -rf /tmp/x", plain_calls[0])
+
+            # Malformed Content-Length returns 400
+            url = await bridge2.start()
+            assert url is not None
+            try:
+                bad_req = urllib.request.Request(
+                    url,
+                    data=b"{bad json",
+                    method="POST",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {bridge2.token}",
+                    },
+                )
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with self.assertRaises(urllib.error.HTTPError) as http_ctx:
+                    await asyncio.to_thread(opener.open, bad_req, timeout=5.0)
+                self.assertEqual(http_ctx.exception.code, 400)
+            finally:
+                await bridge2.stop()
+
+            # 3. safe_reply_md raises immediately after 2 RetryAfter attempts (does NOT hammer plain fallback)
+            bot = AgyTelegramBot()
+            reply_mock = AsyncMock(side_effect=RetryAfter(timedelta(seconds=0.01)))
+            upd = SimpleNamespace(effective_message=SimpleNamespace(reply_text=reply_mock))
+            with patch("handlers.messaging.asyncio.sleep", new=AsyncMock()):
+                with self.assertRaises(RetryAfter):
+                    await bot.safe_reply_md(upd, "**bold** message")
+            self.assertEqual(reply_mock.await_count, 2)
+
+        asyncio.run(_run_async_checks())
+
+        # 4. diagnostics.check_env_file flags malformed optional config values & AgyTelegramBot sanitizes defaults
+        with tempfile.TemporaryDirectory() as tmp:
+            ef = Path(tmp) / ".env"
+            ef.write_text(
+                "TELEGRAM_BOT_TOKEN=123:abc\n"
+                "ALLOWED_USER_IDS=42\n"
+                "AGY_MODE=bogus\n"
+                "AGY_EFFORT=turbo\n"
+                "AGY_MODEL=--evil\n"
+                "AGY_AGENT=--evil\n"
+                "APPROVAL_TIMEOUT_SECONDS=abc\n",
+                encoding="utf-8",
+            )
+            os.chmod(ef, 0o600)
+            res = check_env_file(ef)
+            self.assertEqual(res.status, "warn")
+            self.assertIn("AGY_MODE=bogus", res.detail)
+            self.assertIn("APPROVAL_TIMEOUT_SECONDS=abc", res.detail)
+
+        saved_bad = {
+            k: os.environ.get(k)
+            for k in ("AGY_MODE", "AGY_EFFORT", "AGY_MODEL", "AGY_AGENT")
+        }
+        try:
+            os.environ["AGY_MODE"] = "bogus"
+            os.environ["AGY_EFFORT"] = "turbo"
+            os.environ["AGY_MODEL"] = "--bad-flag"
+            os.environ["AGY_AGENT"] = "--bad-flag"
+            with patch.object(bot_mod, "load_dotenv"):
+                sanitized_bot = AgyTelegramBot()
+            cfg_def = sanitized_bot.store.get(42)
+            self.assertEqual(cfg_def.mode, "accept-edits")
+            self.assertEqual(cfg_def.effort, "")
+            self.assertEqual(cfg_def.model, "")
+            self.assertEqual(cfg_def.agent, "")
+        finally:
+            for k, v in saved_bad.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 if __name__ == "__main__":

@@ -13,7 +13,14 @@ from typing import Any, Literal
 
 from approval_hook import inspect_hook_health, resolve_approval_timeout
 from audit_log import resolve_audit_log_path
-from session_runtime import parse_dotenv_file, resolve_agy_bin
+from session_runtime import (
+    _VALID_EFFORTS,
+    _VALID_MODES,
+    is_valid_agent_spec,
+    is_valid_model_spec,
+    parse_dotenv_file,
+    resolve_agy_bin,
+)
 
 CheckStatus = Literal["ok", "warn", "fail"]
 _AUDIT_PATH_UNSET = object()
@@ -86,15 +93,42 @@ def check_env_file(env_file: Path) -> CheckResult:
         if len(ids) > 1
         else ""
     )
+    config_warnings: list[str] = []
+    raw_mode = kv.get("AGY_MODE", "").strip().lower()
+    if raw_mode and raw_mode not in _VALID_MODES:
+        config_warnings.append(f"AGY_MODE={raw_mode} 无效")
+    raw_effort = kv.get("AGY_EFFORT", "").strip().lower()
+    if raw_effort and raw_effort not in _VALID_EFFORTS:
+        config_warnings.append(f"AGY_EFFORT={raw_effort} 无效")
+    raw_model = kv.get("AGY_MODEL", "").strip()
+    if raw_model and not is_valid_model_spec(raw_model):
+        config_warnings.append("AGY_MODEL 格式无效")
+    raw_agent = kv.get("AGY_AGENT", "").strip()
+    if raw_agent and not is_valid_agent_spec(raw_agent):
+        config_warnings.append("AGY_AGENT 格式无效")
+    raw_timeout = kv.get("APPROVAL_TIMEOUT_SECONDS", "").strip()
+    if raw_timeout:
+        try:
+            float(raw_timeout)
+        except ValueError:
+            config_warnings.append(f"APPROVAL_TIMEOUT_SECONDS={raw_timeout} 非数字")
+
     private_ok, mode_info = _check_file_mode_private(env_file)
-    if not private_ok:
-        hint_parts = [f"建议收紧权限: chmod 600 {env_file}"]
+    if not private_ok or config_warnings:
+        detail_parts = [f"配置已就绪（白名单 {len(ids)} 人）"]
+        hint_parts: list[str] = []
+        if not private_ok:
+            detail_parts.append(f"权限过宽（{mode_info}）")
+            hint_parts.append(f"建议收紧权限: chmod 600 {env_file}")
+        if config_warnings:
+            detail_parts.append("配置项异常: " + "、".join(config_warnings))
+            hint_parts.append(f"请检查 {env_file} 中的上述可选配置")
         if multi_user_hint:
             hint_parts.append(multi_user_hint)
         return CheckResult(
             name="env",
             status="warn",
-            detail=f"配置已就绪（白名单 {len(ids)} 人），但权限过宽（{mode_info}）",
+            detail="，但".join([detail_parts[0], "；".join(detail_parts[1:])]),
             hint="；".join(hint_parts),
         )
     return CheckResult(

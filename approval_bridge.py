@@ -13,15 +13,18 @@ from typing import Any, Callable
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, RetryAfter, TelegramError
 
 from agy_telemetry import _h, approval_command_key, explain_command_approval_reason
 from approval_hook import (
+    _is_truthy_arg,
     classify_protected_file_target,
+    command_touches_critical_target,
     extract_file_target_path,
     is_known_tool,
 )
 from audit_log import ApprovalAuditLog
+from services.redelivery import _retry_after_seconds
 from session_runtime import PendingApproval
 
 logger = logging.getLogger("agy-telegram-bot")
@@ -48,6 +51,7 @@ class ApprovalBridge:
         self.pending_approvals: dict[str, PendingApproval] = {}
         self.session_allowed_cmds: dict[int, set[str]] = defaultdict(set)
         self.last_prompt_message_id: dict[int, int] = {}
+        self._send_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._bot: Any = None
         self.audit_log: ApprovalAuditLog | None = (
             ApprovalAuditLog(audit_log_path) if audit_log_path is not None else None
@@ -269,7 +273,13 @@ class ApprovalBridge:
                 )
                 return
 
-            content_len = int(headers.get("content-length", "0") or "0")
+            try:
+                content_len = int(headers.get("content-length", "0") or "0")
+            except ValueError:
+                await self._send_http_json(
+                    writer, 400, "Bad Request", {"decision": "deny"}
+                )
+                return
             if content_len <= 0 or content_len > 1024 * 1024:
                 await self._send_http_json(
                     writer, 400, "Bad Request", {"decision": "deny"}
@@ -279,8 +289,25 @@ class ApprovalBridge:
             raw_body = await asyncio.wait_for(
                 reader.readexactly(content_len), timeout=10.0
             )
-            data = json.loads(raw_body.decode("utf-8", errors="replace"))
-            chat_id = int(data.get("chat_id", 0))
+            try:
+                data = json.loads(raw_body.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                await self._send_http_json(
+                    writer, 400, "Bad Request", {"decision": "deny"}
+                )
+                return
+            if not isinstance(data, dict):
+                await self._send_http_json(
+                    writer, 400, "Bad Request", {"decision": "deny"}
+                )
+                return
+            try:
+                chat_id = int(data.get("chat_id", 0))
+            except (TypeError, ValueError):
+                await self._send_http_json(
+                    writer, 400, "Bad Request", {"decision": "deny"}
+                )
+                return
             if chat_id not in self.allowed_users:
                 await self._send_http_json(
                     writer, 403, "Forbidden", {"decision": "deny"}
@@ -375,20 +402,31 @@ class ApprovalBridge:
                 or ""
             ).strip()
             summary = str(tool_args.get("toolSummary") or "").strip()
-            bypass_sandbox = bool(
-                tool_args.get("BypassSandbox") or tool_args.get("bypassSandbox")
+            bypass_sandbox = _is_truthy_arg(
+                tool_args.get("BypassSandbox")
+                if "BypassSandbox" in tool_args
+                else tool_args.get("bypassSandbox")
             )
             display_cmd = command or json.dumps(tool_args, ensure_ascii=False)[:400]
-            allow_key = approval_command_key(
-                command,
-                bypass_sandbox=bypass_sandbox,
-                path_env=path_env,
+            touches_critical = command_touches_critical_target(command)
+            allow_key = (
+                None
+                if touches_critical
+                else approval_command_key(
+                    command,
+                    bypass_sandbox=bypass_sandbox,
+                    path_env=path_env,
+                )
             )
             card_title = "▎<b>请求授权执行命令</b>"
-            flag_reason = explain_command_approval_reason(
-                command,
-                bypass_sandbox=bypass_sandbox,
-                allow_key=allow_key,
+            flag_reason = (
+                "命令涉及受控敏感/安全核心路径，仅限单次授权"
+                if touches_critical
+                else explain_command_approval_reason(
+                    command,
+                    bypass_sandbox=bypass_sandbox,
+                    allow_key=allow_key,
+                )
             )
         else:
             command = ""
@@ -503,13 +541,47 @@ class ApprovalBridge:
             [InlineKeyboardButton("❌ 拒绝", callback_data=f"approve:deny:{request_id}")],
         ]
 
+        async def _send_prompt_card() -> Any:
+            html_body = "\n".join(lines)
+            markup = InlineKeyboardMarkup(rows)
+            async with self._send_locks[chat_id]:
+                for attempt in range(2):
+                    try:
+                        return await self._bot.send_message(
+                            chat_id=chat_id,
+                            text=html_body,
+                            parse_mode=ParseMode.HTML,
+                            reply_markup=markup,
+                        )
+                    except RetryAfter as exc:
+                        if attempt == 0:
+                            await asyncio.sleep(
+                                min(_retry_after_seconds(exc) + 0.5, 10.0)
+                            )
+                            continue
+                        raise
+                    except BadRequest:
+                        plain_lines = [
+                            "请求授权操作",
+                            f"目录: {cwd}" if cwd else "",
+                            f"原因: {flag_reason}" if flag_reason else "",
+                            display_cmd[:1500],
+                            f"{int(self.approval_timeout)} 秒内未操作将自动拒绝",
+                        ]
+                        return await self._bot.send_message(
+                            chat_id=chat_id,
+                            text="\n".join(ln for ln in plain_lines if ln),
+                            reply_markup=markup,
+                        )
+                    except TelegramError:
+                        if attempt == 0:
+                            await asyncio.sleep(0.8)
+                            continue
+                        raise
+            raise TelegramError("Approval prompt delivery exhausted retries.")
+
         try:
-            pending.message = await self._bot.send_message(
-                chat_id=chat_id,
-                text="\n".join(lines),
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup(rows),
-            )
+            pending.message = await _send_prompt_card()
             mid = getattr(pending.message, "message_id", None)
             if isinstance(mid, int):
                 self.last_prompt_message_id[chat_id] = mid

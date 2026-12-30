@@ -133,6 +133,42 @@ MAX_APPROVAL_TIMEOUT = 600
 _HOOK_CALL_RE = re.compile(
     r"""(?:\bexec\s+|then\s+)(?P<py>'[^']+'|"[^"]+"|[^\s;]+)\s+(?P<script>'[^']+'|"[^"]+"|[^\s;]+)"""
 )
+_CRITICAL_SHELL_TARGET_RE = re.compile(
+    r"""(?:^|[\s/'\"=,:;()&|<>])("""
+    r"""\.env(?:\.[A-Za-z0-9._-]+)?|"""
+    r"""hooks\.json|"""
+    r"""approval_hook\.py|"""
+    r"""approval_bridge\.py|"""
+    r"""security_policy\.py|"""
+    r"""command_guard\.py|"""
+    r"""audit_log\.py|"""
+    r"""state\.json(?:\.lock)?|"""
+    r"""approval_audit\.jsonl(?:\.1|\.lock)?|"""
+    r"""install(?:-service)?\.sh|"""
+    r"""\.ssh|"""
+    r"""\.gemini|"""
+    r"""\.aws|"""
+    r"""\.kube|"""
+    r"""\.gnupg|"""
+    r"""\.(?:bashrc|bash_profile|bash_login|profile|zshrc|zprofile|zshenv|gitconfig|netrc|npmrc|pypirc)|"""
+    r"""/etc/(?:sudoers(?:\.d)?|crontab|cron\.[a-z]+|systemd)|"""
+    r"""agy-telegram-bot\.service"""
+    r""")(?:$|[\s/'\"=,:;()&|<>])""",
+    re.IGNORECASE,
+)
+
+
+def command_touches_critical_target(command: str) -> bool:
+    """Return True if a shell command references security-critical configs, credentials, or hook files."""
+    text = (command or "").strip()
+    if not text:
+        return False
+    for match in _CRITICAL_SHELL_TARGET_RE.finditer(text):
+        token = match.group(1).strip().rstrip("/").lower()
+        if token == ".env.example":
+            continue
+        return True
+    return False
 
 
 def _env_flag_enabled(*keys: str) -> bool:
@@ -750,7 +786,8 @@ def main() -> int:
         return 0
 
     # In official-aligned `auto` + `--sandbox` mode, delegate sandboxed `run_command` to agy's native
-    # auto/sandbox engine while continuing to gate BypassSandbox, sensitive files, and high-risk/MCP tools.
+    # auto/sandbox engine while continuing to gate BypassSandbox, commands referencing critical files,
+    # sensitive file edits, and high-risk/MCP tools.
     tg_mode = os.environ.get("AGY_TG_MODE", "").strip().lower()
     tg_sandbox = os.environ.get("AGY_TG_SANDBOX", "").strip() == "1"
     if tool_name == "run_command" and tg_mode == "auto" and tg_sandbox:
@@ -759,7 +796,14 @@ def main() -> int:
             if "BypassSandbox" in tool_args
             else tool_args.get("bypassSandbox")
         )
-        if not bypass_sandbox:
+        cmd_line = str(
+            tool_args.get("CommandLine")
+            or tool_args.get("command")
+            or tool_args.get("commandLine")
+            or tool_args.get("cmd")
+            or ""
+        )
+        if not bypass_sandbox and not command_touches_critical_target(cmd_line):
             emit({"decision": "allow"})
             return 0
 

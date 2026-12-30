@@ -139,7 +139,7 @@ class MessagingMixin:
                     if attempt == 0:
                         await asyncio.sleep(min(_retry_after_seconds(exc) + 0.5, 12.0))
                         continue
-                    break
+                    raise
                 except BadRequest as exc:
                     logger.debug("HTML reply fallback to plain text: %s", exc)
                     break

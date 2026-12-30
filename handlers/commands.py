@@ -621,13 +621,7 @@ class CommandHandlersMixin:
             await query.answer("正在刷新模型列表...")
             models, err = await self.fetch_available_models(force_refresh=True)
             text, markup = self._build_model_picker(cfg, models, notice=err)
-            try:
-                await query.edit_message_text(
-                    text, parse_mode=ParseMode.HTML, reply_markup=markup
-                )
-            except BadRequest as exc:
-                if "Message is not modified" not in str(exc):
-                    logger.debug("Model refresh edit ignored: %s", exc)
+            await self._edit_html_card(query, text, reply_markup=markup)
             return
 
         models, err = await self.fetch_available_models(force_refresh=False)
@@ -636,13 +630,7 @@ class CommandHandlersMixin:
         if data == "model:back":
             await query.answer()
             text, markup = self._build_model_picker(cfg, models, notice=err)
-            try:
-                await query.edit_message_text(
-                    text, parse_mode=ParseMode.HTML, reply_markup=markup
-                )
-            except BadRequest as exc:
-                if "Message is not modified" not in str(exc):
-                    logger.debug("Model back edit ignored: %s", exc)
+            await self._edit_html_card(query, text, reply_markup=markup)
             return
 
         if data.startswith("model:fam:"):
@@ -654,20 +642,11 @@ class CommandHandlersMixin:
             if not (0 <= fam_idx < len(families)):
                 await query.answer("模型列表已更新，请重新选择", show_alert=True)
                 text, markup = self._build_model_picker(cfg, models, notice=err)
-                with suppress(TelegramError):
-                    await query.edit_message_text(
-                        text, parse_mode=ParseMode.HTML, reply_markup=markup
-                    )
+                await self._edit_html_card(query, text, reply_markup=markup)
                 return
             await query.answer()
             text, markup = self._build_effort_picker(cfg, families, fam_idx)
-            try:
-                await query.edit_message_text(
-                    text, parse_mode=ParseMode.HTML, reply_markup=markup
-                )
-            except BadRequest as exc:
-                if "Message is not modified" not in str(exc):
-                    logger.debug("Effort step edit ignored: %s", exc)
+            await self._edit_html_card(query, text, reply_markup=markup)
             return
 
         if chat_id in self.running_chats:
@@ -746,13 +725,7 @@ class CommandHandlersMixin:
         else:
             text, markup = self._build_model_picker(cfg, models, notice=err)
 
-        try:
-            await query.edit_message_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=markup
-            )
-        except BadRequest as exc:
-            if "Message is not modified" not in str(exc):
-                logger.debug("Model select edit ignored: %s", exc)
+        await self._edit_html_card(query, text, reply_markup=markup)
 
     async def on_settings_callback(
         self: Any, update: Update, context: ContextTypes.DEFAULT_TYPE

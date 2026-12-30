@@ -14,7 +14,8 @@ All notable changes to `agy-telegram-bot` are documented in this file.
 ### 架构精简与补发可靠性修复
 - **分段防重复补发与限流恢复**：将未送达回复补发抽离至 `services/redelivery.py`（`RedeliveryMixin`），为 `_send_direct_md` 增加 `RetryAfter`（兼容 `timedelta`）重试，并引入 `PartialReplyDeliveryError` 仅将剩余未发出的分段重新入队，杜绝长消息中途失败导致前段重复发送；`/restart` 前自动尝试快速冲洗未送达缓冲。
 - **声明式热重启安全冻结**：抽离 `services/security_policy.py`，将全部 10 项热重启防降级/防提权规则收敛为单一声明式配置表，显著精简 `bot.py` 并降低遗漏风险。
-- 自动化单元测试扩充至 **132 项**。
+- **深度安全与可靠性加固**：`auto + sandbox` 下封堵通过 `run_command` 读写 `.env`/`hooks.json`/`approval_*`/`.ssh`/`.bashrc` 等敏感路径的旁路（且禁止此类命令加入会话白名单）；`ApprovalBridge` 增加按聊天串行发卡、瞬时超时自动重试、`BadRequest` 纯文本降级与严格 `400` 参数校验；修复 `safe_reply_md` 连续 `RetryAfter` 触发 4 倍限流放大及 `README.md` 非交互安装管道环境变量位置缺陷；补全异步任务关闭排空与 `.env` 可选配置合法性自检。
+- 自动化单元测试扩充至 **133 项**。
 
 ## [v1.4.0] - 2026-12-08
 

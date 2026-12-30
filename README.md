@@ -45,11 +45,12 @@ curl -fsSL https://raw.githubusercontent.com/passeway/agy-telegram-bot/main/inst
 > - 重复运行同一条命令即可**一键无损升级**（已有 `.env` 与 `state.json` 不会被覆盖）。
 > - 支持通过环境变量非交互安装或自定义安装路径：
 >   ```bash
->   INSTALL_DIR=/opt/agy-telegram-bot \
->   TELEGRAM_BOT_TOKEN="123456:your-bot-token" \
->   ALLOWED_USER_IDS="123456789" \
->   AGY_MODE="auto" \
->   curl -fsSL https://raw.githubusercontent.com/passeway/agy-telegram-bot/main/install.sh | bash
+>   curl -fsSL https://raw.githubusercontent.com/passeway/agy-telegram-bot/main/install.sh | \
+>     INSTALL_DIR=/opt/agy-telegram-bot \
+>     TELEGRAM_BOT_TOKEN="123456:your-bot-token" \
+>     ALLOWED_USER_IDS="123456789" \
+>     AGY_MODE="auto" \
+>     bash
 >   ```
 
 <details>
@@ -220,7 +221,7 @@ agy-telegram-bot/
 ├── stream_parser.py              # agy stream-json NDJSON 事件流状态机
 ├── tg_markdown.py                # Markdown → 结构化 Telegram HTML 与短代码块不腰斩分段
 ├── templates/                    # 脱敏长期记忆与按需技能库初始化模板
-└── tests/                        # 运行时隔离的模块化单元测试套件（132 项）
+└── tests/                        # 运行时隔离的模块化单元测试套件（133 项）
 ```
 
 ### 运行单元测试

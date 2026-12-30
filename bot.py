@@ -94,11 +94,14 @@ from services import (
 from services.redelivery import _PARTIAL_REDELIVERY_HEADER
 from session_runtime import (
     MAX_UPLOAD_BYTES,
+    _VALID_EFFORTS,
+    _VALID_MODES,
     BotStateStore,
     PendingApproval,
     PersistentSession,
     StreamLineTooLongError,
     _readline_safe,
+    is_valid_agent_spec,
     is_valid_conversation_id,
     is_valid_model_spec,
     load_dotenv,
@@ -184,7 +187,11 @@ class AgyTelegramBot(
         self.allow_sandbox_off: bool = policy.allow_sandbox_off
         self.allow_unsafe_mode: bool = policy.allow_unsafe_mode
 
-        self.effort = os.environ.get("AGY_EFFORT", "").strip()
+        raw_effort = os.environ.get("AGY_EFFORT", "").strip().lower()
+        if raw_effort and raw_effort not in _VALID_EFFORTS:
+            logger.warning("Ignoring invalid AGY_EFFORT=%r in .env; using default.", raw_effort)
+            raw_effort = ""
+        self.effort = raw_effort
         self.print_timeout = os.environ.get("AGY_TIMEOUT", "0").strip()
         self.proxy_url = (
             os.environ.get("TELEGRAM_PROXY", "").strip()
@@ -225,16 +232,28 @@ class AgyTelegramBot(
             os.chmod(UPLOAD_DIR, 0o700)
         home_dir = str(Path.home())
         default_workdir = os.environ.get("AGY_WORKDIR", home_dir).strip() or home_dir
+        raw_default_model = os.environ.get("AGY_MODEL", "").strip()
+        if raw_default_model and not is_valid_model_spec(raw_default_model):
+            logger.warning("Ignoring invalid AGY_MODEL=%r in .env; using default.", raw_default_model)
+            raw_default_model = ""
+        raw_default_mode = (os.environ.get("AGY_MODE", "accept-edits").strip() or "accept-edits").lower()
+        if raw_default_mode not in _VALID_MODES:
+            logger.warning("Ignoring invalid AGY_MODE=%r in .env; falling back to accept-edits.", raw_default_mode)
+            raw_default_mode = "accept-edits"
+        raw_default_agent = os.environ.get("AGY_AGENT", "").strip()
+        if raw_default_agent and not is_valid_agent_spec(raw_default_agent):
+            logger.warning("Ignoring invalid AGY_AGENT=%r in .env; using default.", raw_default_agent)
+            raw_default_agent = ""
         defaults = ChatConfig(
             conversation_id=None,
             workdir=default_workdir,
-            model=os.environ.get("AGY_MODEL", "").strip(),
+            model=raw_default_model,
             effort=self.effort,
-            mode=os.environ.get("AGY_MODE", "accept-edits").strip() or "accept-edits",
+            mode=raw_default_mode,
             sandbox=(True if not self.allow_sandbox_off else policy.env_sandbox),
             skip_permissions=(policy.env_skip_perms and self.allow_unsafe_mode),
             verbose=parse_bool(os.environ.get("AGY_VERBOSE"), default=False),
-            agent=os.environ.get("AGY_AGENT", "").strip(),
+            agent=raw_default_agent,
         )
         self.store = BotStateStore(STATE_FILE, defaults)
         state_hardened = False
@@ -852,6 +871,8 @@ class AgyTelegramBot(
         finally:
             stop_typing.set()
             typing_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await typing_task
             _ = was_cancelled
 
     # ---------------- Hot Restart & Application Lifecycle ----------------

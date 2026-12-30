@@ -141,7 +141,7 @@ from pathlib import Path
 
 env_path = Path(sys.argv[1])
 key = sys.argv[2]
-val = sys.argv[3]
+val = sys.argv[3].replace("\r", "").replace("\n", "")
 lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.is_file() else []
 out = []
 replaced = False
@@ -162,8 +162,8 @@ PYEOF
 
 has_required_env() {
   [[ -f "${ENV_FILE}" ]] \
-    && grep -qE '^[[:space:]]*TELEGRAM_BOT_TOKEN=[^[:space:]#]+' "${ENV_FILE}" \
-    && grep -qE '^[[:space:]]*ALLOWED_USER_IDS=[0-9,-]+' "${ENV_FILE}"
+    && grep -qE "^[[:space:]]*(export[[:space:]]+)?TELEGRAM_BOT_TOKEN=[[:space:]]*[\"']?[^[:space:]#]+" "${ENV_FILE}" \
+    && grep -qE "^[[:space:]]*(export[[:space:]]+)?ALLOWED_USER_IDS=[[:space:]]*[\"']?[0-9]+" "${ENV_FILE}"
 }
 
 if has_required_env; then
