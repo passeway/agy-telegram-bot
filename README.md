@@ -221,7 +221,7 @@ agy-telegram-bot/
 ├── stream_parser.py              # agy stream-json NDJSON 事件流状态机
 ├── tg_markdown.py                # Markdown → 结构化 Telegram HTML 与短代码块不腰斩分段
 ├── templates/                    # 脱敏长期记忆与按需技能库初始化模板
-└── tests/                        # 运行时隔离的模块化单元测试套件（133 项）
+└── tests/                        # 运行时隔离的模块化单元测试套件（134 项）
 ```
 
 ### 运行单元测试

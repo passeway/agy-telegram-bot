@@ -926,6 +926,111 @@ class TestV141Upgrades(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    def test_round2_audit_fixes_installer_custom_audit_bridge_html_cancel_stale_and_resume(self) -> None:
+        import subprocess
+
+        # 1. install-service.sh: valid syntax, no eval, owns uploads/.env for non-root RUN_USER
+        svc_sh = REPO_ROOT / "install-service.sh"
+        svc_text = svc_sh.read_text(encoding="utf-8")
+        proc_s = subprocess.run(["bash", "-n", str(svc_sh)], capture_output=True, text=True, timeout=5)
+        self.assertEqual(proc_s.returncode, 0, msg=proc_s.stderr)
+        self.assertNotIn("eval echo", svc_text)
+        self.assertIn('chown "${RUN_USER}:${RUN_USER}" "${APP_DIR}" "${ENV_FILE}" "${APP_DIR}/uploads"', svc_text)
+
+        # 2. command_touches_critical_target guards custom AGY_TG_AUDIT_LOG and agy-ipv4-bin
+        self.assertTrue(command_touches_critical_target("ls ~/.local/agy-ipv4-bin/agy"))
+        old_custom = os.environ.get("AGY_TG_AUDIT_LOG")
+        try:
+            os.environ["AGY_TG_AUDIT_LOG"] = "/var/tmp/my_custom_audit.jsonl"
+            self.assertTrue(command_touches_critical_target("rm -f /var/tmp/my_custom_audit.jsonl"))
+            self.assertTrue(command_touches_critical_target("cat my_custom_audit.jsonl.1"))
+            self.assertFalse(command_touches_critical_target("cat /var/tmp/unrelated.jsonl"))
+        finally:
+            if old_custom is None:
+                os.environ.pop("AGY_TG_AUDIT_LOG", None)
+            else:
+                os.environ["AGY_TG_AUDIT_LOG"] = old_custom
+
+        async def _run() -> None:
+            # 3a. Approval card clips heavy HTML-expanding command cleanly <= 4096 chars
+            sent_texts: list[str] = []
+
+            async def _cap(chat_id: int, text: str, **_kw: object) -> object:
+                sent_texts.append(text)
+                return SimpleNamespace(message_id=800 + len(sent_texts), edit_text=AsyncMock())
+
+            bridge = ApprovalBridge(allowed_users={42}, approval_timeout=0.03)
+            bridge.bind_bot(SimpleNamespace(send_message=_cap))
+            heavy_cmd = "<&>" * 500
+            await bridge.request_telegram_approval(
+                42, "run_command", {"CommandLine": heavy_cmd}, "/root"
+            )
+            self.assertEqual(len(sent_texts), 1)
+            self.assertLessEqual(len(sent_texts[0]), 4096)
+            self.assertEqual(sent_texts[0].count("<pre><code>"), sent_texts[0].count("</code></pre>"))
+
+            # 3b. Request cancelled while queued behind _send_locks never sends a ghost card
+            send_calls = [0]
+
+            async def _count_send(chat_id: int, text: str, **_kw: object) -> object:
+                send_calls[0] += 1
+                return SimpleNamespace(message_id=810, edit_text=AsyncMock())
+
+            bridge_cancel = ApprovalBridge(allowed_users={42}, approval_timeout=5.0)
+            bridge_cancel.bind_bot(SimpleNamespace(send_message=_count_send))
+            async with bridge_cancel._send_locks[42]:
+                req_task = asyncio.create_task(
+                    bridge_cancel.request_telegram_approval(
+                        42, "run_command", {"CommandLine": "rm -rf /tmp/ghost"}, "/root"
+                    )
+                )
+                await asyncio.sleep(0.02)
+                await bridge_cancel.cancel_for_chat(42)
+            decision = await req_task
+            self.assertEqual(decision["decision"], "deny")
+            self.assertEqual(send_calls[0], 0)
+
+            # 4. _cleanup_stale_approvals scales max_age_secs with approval_timeout (e.g. 600s -> 660s)
+            os.environ["APPROVAL_TIMEOUT_SECONDS"] = "600"
+            with patch.object(bot_mod, "load_dotenv"):
+                bot = AgyTelegramBot()
+            self.assertEqual(bot.approval_timeout, 600.0)
+            recorded_max_age: list[float] = []
+
+            def _fake_cleanup(max_age_secs: float = 300.0) -> int:
+                recorded_max_age.append(max_age_secs)
+                bot._shutting_down = True
+                return 0
+
+            bot.approval_bridge.cleanup_stale = _fake_cleanup  # type: ignore[method-assign]
+            bot._reap_idle_sessions = AsyncMock(return_value=0)  # type: ignore[method-assign]
+            bot._flush_all_undelivered_replies = AsyncMock(return_value=0)  # type: ignore[method-assign]
+            with patch("services.session_service.asyncio.sleep", new=AsyncMock()):
+                await bot._cleanup_stale_approvals()
+            self.assertEqual(recorded_max_age, [660.0])
+
+            # 5. on_resume_callback rejects malformed conversation IDs
+            bot._shutting_down = False
+            bot._restart_session_bg = AsyncMock()  # type: ignore[method-assign]
+            q_bad = SimpleNamespace(
+                data="resume:set:--dangerously-skip-permissions",
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+            )
+            await bot.on_resume_callback(
+                SimpleNamespace(
+                    callback_query=q_bad,
+                    effective_user=SimpleNamespace(id=42, username="owner"),
+                    effective_chat=SimpleNamespace(id=42, type="private"),
+                ),
+                SimpleNamespace(),
+            )
+            self.assertIsNone(bot.store.get(42).conversation_id)
+            bot._restart_session_bg.assert_not_awaited()
+            q_bad.answer.assert_awaited_with("无效的会话 ID", show_alert=True)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

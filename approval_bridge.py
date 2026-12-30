@@ -15,7 +15,12 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
-from agy_telemetry import _h, approval_command_key, explain_command_approval_reason
+from agy_telemetry import (
+    _clip_for_html_pre,
+    _h,
+    approval_command_key,
+    explain_command_approval_reason,
+)
 from approval_hook import (
     _is_truthy_arg,
     classify_protected_file_target,
@@ -514,7 +519,8 @@ class ApprovalBridge:
         lines = [card_title]
         if meta_lines:
             lines.append("\n<blockquote>" + "\n".join(meta_lines) + "</blockquote>")
-        lines.append(f"\n<pre><code>{_h(display_cmd[:1500])}</code></pre>")
+        clipped_html = _clip_for_html_pre(display_cmd[:1500], 2800)
+        lines.append(f"\n<pre><code>{clipped_html}</code></pre>")
         if len(display_cmd) > 1500:
             lines.append(
                 f"\n⚠️ <b>命令过长已截断</b><i>（仅展示前 1500 / {len(display_cmd)} 字符，请谨慎授权）</i>"
@@ -546,6 +552,8 @@ class ApprovalBridge:
             markup = InlineKeyboardMarkup(rows)
             async with self._send_locks[chat_id]:
                 for attempt in range(2):
+                    if future.done():
+                        return None
                     try:
                         return await self._bot.send_message(
                             chat_id=chat_id,
@@ -561,6 +569,8 @@ class ApprovalBridge:
                             continue
                         raise
                     except BadRequest:
+                        if future.done():
+                            return None
                         plain_lines = [
                             "请求授权操作",
                             f"目录: {cwd}" if cwd else "",
@@ -582,6 +592,8 @@ class ApprovalBridge:
 
         try:
             pending.message = await _send_prompt_card()
+            if pending.message is None and future.done():
+                return future.result()
             mid = getattr(pending.message, "message_id", None)
             if isinstance(mid, int):
                 self.last_prompt_message_id[chat_id] = mid

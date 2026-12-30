@@ -5,7 +5,10 @@ APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${APP_DIR}/.env"
 SERVICE_NAME="agy-telegram-bot.service"
 RUN_USER="${SUDO_USER:-$(id -un)}"
-RUN_HOME="$(eval echo "~${RUN_USER}")"
+RUN_HOME="$(getent passwd "${RUN_USER}" | cut -d: -f6 || true)"
+if [[ -z "${RUN_HOME}" ]]; then
+  RUN_HOME="${HOME}"
+fi
 PYTHON_BIN="${APP_DIR}/.venv/bin/python"
 
 if [[ ! -x "${PYTHON_BIN}" ]]; then
@@ -23,7 +26,8 @@ if [[ ! -f "${ENV_FILE}" ]]; then
   exit 1
 fi
 
-if ! grep -qE '^TELEGRAM_BOT_TOKEN=.+' "${ENV_FILE}" || ! grep -qE '^ALLOWED_USER_IDS=.+' "${ENV_FILE}"; then
+if ! grep -qE "^[[:space:]]*(export[[:space:]]+)?TELEGRAM_BOT_TOKEN=[[:space:]]*[\"']?[^[:space:]#]+" "${ENV_FILE}" \
+  || ! grep -qE "^[[:space:]]*(export[[:space:]]+)?ALLOWED_USER_IDS=[[:space:]]*[\"']?[0-9]+" "${ENV_FILE}"; then
   echo "请确认 ${ENV_FILE} 中已填写 TELEGRAM_BOT_TOKEN 和 ALLOWED_USER_IDS。"
   exit 1
 fi
@@ -32,6 +36,7 @@ chmod 750 "${APP_DIR}"
 chmod 600 "${ENV_FILE}"
 mkdir -p "${APP_DIR}/uploads"
 chmod 700 "${APP_DIR}/uploads"
+chown "${RUN_USER}:${RUN_USER}" "${APP_DIR}" "${ENV_FILE}" "${APP_DIR}/uploads" 2>/dev/null || true
 chmod -R go-w "${APP_DIR}/.venv" "${APP_DIR}/.git" "${APP_DIR}/__pycache__" "${APP_DIR}/handlers" "${APP_DIR}/services" "${APP_DIR}/telemetry" "${APP_DIR}/ui" "${APP_DIR}/tests" 2>/dev/null || true
 chmod 750 "${APP_DIR}/tests" 2>/dev/null || true
 

@@ -363,7 +363,8 @@ class SessionServiceMixin:
         while not self._shutting_down:
             try:
                 await asyncio.sleep(60)
-                self.approval_bridge.cleanup_stale(max_age_secs=300.0)
+                stale_age = max(300.0, float(getattr(self, "approval_timeout", 120.0)) + 60.0)
+                self.approval_bridge.cleanup_stale(max_age_secs=stale_age)
                 await self._reap_idle_sessions()
                 flush_undelivered = getattr(self, "_flush_all_undelivered_replies", None)
                 if callable(flush_undelivered):

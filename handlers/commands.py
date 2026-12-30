@@ -1086,6 +1086,9 @@ class CommandHandlersMixin:
             await self._restart_session_bg(chat_id)
         elif data.startswith("resume:set:"):
             target_id = data[len("resume:set:") :].strip()
+            if not is_valid_conversation_id(target_id):
+                await query.answer("无效的会话 ID", show_alert=True)
+                return
             if cfg.conversation_id != target_id:
                 self.approval_bridge.clear_session_allowlist(chat_id)
                 cfg.conversation_id = target_id

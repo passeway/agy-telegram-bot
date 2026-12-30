@@ -145,6 +145,7 @@ _CRITICAL_SHELL_TARGET_RE = re.compile(
     r"""state\.json(?:\.lock)?|"""
     r"""approval_audit\.jsonl(?:\.1|\.lock)?|"""
     r"""install(?:-service)?\.sh|"""
+    r"""agy-ipv4-bin|"""
     r"""\.ssh|"""
     r"""\.gemini|"""
     r"""\.aws|"""
@@ -168,6 +169,23 @@ def command_touches_critical_target(command: str) -> bool:
         if token == ".env.example":
             continue
         return True
+    # Also guard custom AGY_AUDIT_LOG paths configured via runtime/process environment
+    for env_key in ("AGY_TG_AUDIT_LOG", "AGY_AUDIT_LOG"):
+        raw_audit = (os.environ.get(env_key) or "").strip()
+        if not raw_audit or raw_audit.lower() in _AUDIT_DISABLE_VALUES:
+            continue
+        audit_name = Path(raw_audit).name
+        for candidate in {raw_audit, audit_name}:
+            if not candidate:
+                continue
+            pat = re.compile(
+                r"""(?:^|[\s/'\"=,:;()&|<>])"""
+                + re.escape(candidate)
+                + r"""(?:\.1|\.lock)?(?:$|[\s/'\"=,:;()&|<>])""",
+                re.IGNORECASE,
+            )
+            if pat.search(text):
+                return True
     return False
 
 
