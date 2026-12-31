@@ -20,5 +20,6 @@ import bot as bot_mod  # noqa: E402
 @pytest.fixture(autouse=True)
 def _isolate_bot_runtime_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bot_mod, "STATE_FILE", tmp_path / "state.json")
+    monkeypatch.setattr(bot_mod, "SCHEDULES_FILE", tmp_path / "schedules.json")
     monkeypatch.setattr(bot_mod, "AUDIT_LOG_FILE", tmp_path / "approval_audit.jsonl")
     monkeypatch.setattr(bot_mod, "RESTART_MARKER", tmp_path / ".restart_notify.json")

@@ -5,6 +5,8 @@ __pycache__/
 *.pyc
 state.json
 state.tmp
+schedules.json
+schedules.tmp
 *.lock
 .restart_notify.json
 approval_audit.jsonl*

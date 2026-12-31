@@ -26,6 +26,11 @@ from agy_telemetry import (
 )
 from approval_hook import inspect_hook_health
 from diagnostics import format_non_hook_warnings_for_status
+from services.scheduler import (
+    describe_cron_human,
+    next_run_time,
+    parse_cron_expr,
+)
 
 _UNSET = object()
 
@@ -595,3 +600,70 @@ class CardsMixin:
             ]
         )
         return text, markup
+
+    def _build_cron_card(
+        self: Any, chat_id: int, *, notice: str | None = None
+    ) -> tuple[str, InlineKeyboardMarkup]:
+        jobs = self.schedule_store.list_for_chat(chat_id)
+        now = datetime.now()
+        tz_name = now.astimezone().tzname() or "本地时区"
+        lines = ["▎<b>定时推送任务</b>"]
+        if notice:
+            lines.append(f"\n<blockquote>{_h(notice)}</blockquote>")
+        if not jobs:
+            lines.append(
+                f"\n<blockquote>暂无定时任务（服务器时区 <code>{_h(tz_name)}</code>）</blockquote>\n"
+                "<i>用法示例：</i>\n"
+                "· <code>/cron add 07:30 查看今天常熟的天气</code>\n"
+                "· <code>/cron add 30 7 * * 1-5 汇总服务器状态</code>"
+            )
+        else:
+            lines.append(
+                f"\n<blockquote>共 <b>{len(jobs)}</b> 项任务 · 服务器时区 <code>{_h(tz_name)}</code></blockquote>"
+            )
+            for idx, job in enumerate(jobs, start=1):
+                icon = "🟢" if job.enabled else "⏸️"
+                human = describe_cron_human(job.cron)
+                next_str = "已暂停"
+                if job.enabled:
+                    try:
+                        nxt = next_run_time(parse_cron_expr(job.cron), after=now)
+                        if nxt is not None:
+                            next_str = nxt.strftime("%m-%d %H:%M")
+                    except ValueError:
+                        next_str = "-"
+                preview = " ".join(job.prompt.split())
+                if len(preview) > 42:
+                    preview = preview[:41] + "…"
+                lines.append(
+                    f"\n<b>{idx}.</b> {icon} <b>{_h(human)}</b> "
+                    f"<code>{_h(job.cron)}</code> · <code>{_h(job.job_id)}</code>\n"
+                    f"· 下次 <code>{_h(next_str)}</code> · {_h(preview)}"
+                )
+            lines.append(
+                "\n<i>新增: <code>/cron add 07:30 任务内容</code></i>"
+            )
+
+        rows: list[list[InlineKeyboardButton]] = []
+        for idx, job in enumerate(jobs[:8], start=1):
+            toggle_lbl = f"⏸️ 暂停 #{idx}" if job.enabled else f"▶️ 启用 #{idx}"
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        toggle_lbl, callback_data=f"cron:toggle:{job.job_id}"
+                    ),
+                    InlineKeyboardButton(
+                        f"▶️ 立即 #{idx}", callback_data=f"cron:run:{job.job_id}"
+                    ),
+                    InlineKeyboardButton(
+                        f"🗑️ 删除 #{idx}", callback_data=f"cron:del:{job.job_id}"
+                    ),
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton("🔄 刷新列表", callback_data="cron:refresh"),
+                InlineKeyboardButton("📊 状态面板", callback_data="status:refresh"),
+            ]
+        )
+        return "\n".join(lines), InlineKeyboardMarkup(rows)

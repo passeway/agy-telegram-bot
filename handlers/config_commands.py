@@ -17,6 +17,12 @@ from agy_telemetry import (
     group_models_by_family,
     has_explicit_effort_suffix,
 )
+from services.scheduler import (
+    describe_cron_human,
+    next_run_time,
+    parse_cron_add_args,
+    parse_cron_expr,
+)
 from session_runtime import (
     is_valid_agent_spec,
     is_valid_model_spec,
@@ -669,3 +675,155 @@ class ConfigCommandsMixin:
             await update.effective_message.reply_text(
                 "📋 已关闭详细进度显示（仅显示回复正文）。"
             )
+
+    async def cmd_cron(
+        self: Any, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        if not self.is_allowed(update):
+            return
+        chat_id = update.effective_chat.id
+        args = list(context.args or [])
+        if not args or args[0].strip().lower() in ("list", "ls"):
+            text, markup = self._build_cron_card(chat_id)
+            await self._reply_html_card(update, text, reply_markup=markup)
+            return
+
+        action = args[0].strip().lower()
+        rest = args[1:]
+
+        if action == "add":
+            try:
+                spec, prompt = parse_cron_add_args(rest)
+                job = self.schedule_store.add(chat_id, spec.expr, prompt)
+            except ValueError as exc:
+                await update.effective_message.reply_text(
+                    f"❌ {_h(str(exc))}", parse_mode=ParseMode.HTML
+                )
+                return
+            nxt = next_run_time(spec)
+            next_str = nxt.strftime("%m-%d %H:%M") if nxt else "-"
+            notice = (
+                f"✅ 已添加定时任务 {job.job_id}（{describe_cron_human(job.cron)}，"
+                f"下次执行 {next_str}）"
+            )
+            text, markup = self._build_cron_card(chat_id, notice=notice)
+            await self._reply_html_card(update, text, reply_markup=markup)
+            return
+
+        if action in ("del", "rm", "delete", "remove"):
+            if not rest:
+                await update.effective_message.reply_text("用法: /cron del <任务ID>")
+                return
+            target_id = rest[0].strip()
+            if not self.schedule_store.remove(chat_id, target_id):
+                await update.effective_message.reply_text(
+                    f"❌ 未找到定时任务: <code>{_h(target_id)}</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            text, markup = self._build_cron_card(
+                chat_id, notice=f"🗑️ 已删除定时任务 {target_id}"
+            )
+            await self._reply_html_card(update, text, reply_markup=markup)
+            return
+
+        if action in ("on", "off", "enable", "disable", "toggle"):
+            if not rest:
+                await update.effective_message.reply_text(
+                    f"用法: /cron {action} <任务ID>"
+                )
+                return
+            target_id = rest[0].strip()
+            desired = (
+                True
+                if action in ("on", "enable")
+                else (False if action in ("off", "disable") else None)
+            )
+            job = self.schedule_store.toggle(chat_id, target_id, enabled=desired)
+            if job is None:
+                await update.effective_message.reply_text(
+                    f"❌ 未找到定时任务: <code>{_h(target_id)}</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            state_txt = "已启用" if job.enabled else "已暂停"
+            text, markup = self._build_cron_card(
+                chat_id, notice=f"{state_txt}定时任务 {job.job_id}"
+            )
+            await self._reply_html_card(update, text, reply_markup=markup)
+            return
+
+        if action == "run":
+            if not rest:
+                await update.effective_message.reply_text("用法: /cron run <任务ID>")
+                return
+            target_id = rest[0].strip()
+            job = self.schedule_store.get_for_chat(chat_id, target_id)
+            if job is None:
+                await update.effective_message.reply_text(
+                    f"❌ 未找到定时任务: <code>{_h(target_id)}</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            self._spawn_scheduled_job(job, manual=True)
+            await update.effective_message.reply_text(
+                f"▶️ 已触发定时任务 <code>{_h(job.job_id)}</code>，执行结果将直接发送至此对话。",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        await update.effective_message.reply_text(
+            "用法:\n"
+            "· <code>/cron</code> — 查看与管理定时任务\n"
+            "· <code>/cron add 07:30 任务内容</code>\n"
+            "· <code>/cron del|on|off|run &lt;ID&gt;</code>",
+            parse_mode=ParseMode.HTML,
+        )
+
+    async def on_cron_callback(
+        self: Any, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        query = update.callback_query
+        if not query:
+            return
+        if not self.is_allowed(update):
+            await query.answer("无权操作", show_alert=True)
+            return
+        chat = update.effective_chat
+        if not chat:
+            await query.answer()
+            return
+        chat_id = chat.id
+        parts = (query.data or "").split(":", 2)
+        action = parts[1] if len(parts) >= 2 else ""
+        target_id = parts[2] if len(parts) >= 3 else ""
+
+        if action == "refresh":
+            await query.answer("已刷新")
+            text, markup = self._build_cron_card(chat_id)
+            await self._edit_html_card(query, text, reply_markup=markup)
+            return
+        if action == "toggle":
+            job = self.schedule_store.toggle(chat_id, target_id)
+            if job is None:
+                await query.answer("任务不存在或已删除", show_alert=True)
+            else:
+                await query.answer("已启用" if job.enabled else "已暂停")
+            text, markup = self._build_cron_card(chat_id)
+            await self._edit_html_card(query, text, reply_markup=markup)
+            return
+        if action == "del":
+            removed = self.schedule_store.remove(chat_id, target_id)
+            await query.answer("已删除" if removed else "任务不存在", show_alert=not removed)
+            text, markup = self._build_cron_card(chat_id)
+            await self._edit_html_card(query, text, reply_markup=markup)
+            return
+        if action == "run":
+            job = self.schedule_store.get_for_chat(chat_id, target_id)
+            if job is None:
+                await query.answer("任务不存在或已删除", show_alert=True)
+                return
+            self._spawn_scheduled_job(job, manual=True)
+            await query.answer("▶️ 已触发执行，结果将直接发回此对话")
+            return
+        await query.answer()

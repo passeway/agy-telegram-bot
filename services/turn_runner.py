@@ -415,9 +415,10 @@ class TurnRunnerMixin:
                 if chat_id in self.cancelled_chats or self._shutting_down:
                     await self._close_session(chat_id)
                     if status_msg_box[0] is not None:
-                        await self.send_final_reply(
-                            update, status_msg_box[0], "🛑 任务已中断。"
-                        )
+                        with suppress(TelegramError):
+                            await self.send_final_reply(
+                                update, status_msg_box[0], "🛑 任务已中断。"
+                            )
                     return True
                 return False
 

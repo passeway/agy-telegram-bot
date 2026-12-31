@@ -1088,6 +1088,107 @@ class TestV141Upgrades(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_round3_audit_hardening_hook_media_cancel_and_markdown(self) -> None:
+        import subprocess
+        import sys
+        from tg_markdown import markdown_to_telegram_html
+
+        # 1. Shell guard parity: .config/gh, .config/systemd, /var/spool/cron, agy-tg, state.tmp
+        for risky_cmd in (
+            "cat ~/.config/gh/hosts.yml",
+            "ls ~/.config/systemd/user",
+            "cat /var/spool/cron/crontabs/root",
+            "sed -i 's/a/b/' ~/.local/bin/agy-tg",
+            "cat /root/agy-telegram-bot/state.tmp",
+        ):
+            self.assertTrue(command_touches_critical_target(risky_cmd), msg=risky_cmd)
+
+        # 2. Empty/missing CommandLine in auto+sandbox fails closed (never auto-allows)
+        hook_script = REPO_ROOT / "approval_hook.py"
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "AGY_TG_MODE": "auto",
+            "AGY_TG_SANDBOX": "1",
+            "AGY_TG_APPROVAL_URL": "http://127.0.0.1:1/approve",
+            "AGY_TG_APPROVAL_TOKEN": "tok",
+            "AGY_TG_CHAT_ID": "42",
+        }
+        for bad_args in ({}, {"CommandLine": "   "}, {"renamed_field": "rm -rf /"}):
+            proc = subprocess.run(
+                [sys.executable, str(hook_script)],
+                input=json.dumps({"toolCall": {"name": "run_command", "args": bad_args}, "cwd": "/root"}),
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(json.loads(proc.stdout.strip())["decision"], "deny", msg=bad_args)
+
+        # 3. Markdown table with bold first column avoids nested <b><b> tags
+        md_table = "| 列1 | 列2 |\n| --- | --- |\n| **必填** | `TOKEN` |"
+        rendered_table = markdown_to_telegram_html(md_table)
+        self.assertIn("· <b>必填</b> — <code>TOKEN</code>", rendered_table)
+        self.assertNotIn("<b><b>", rendered_table)
+
+        # 4. Media group rejected as busy ignores subsequent items even after queue drains,
+        #    and cancelled single-file download unlinks orphan file on disk.
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_uploads = Path(tmp) / "uploads"
+                with patch.object(bot_mod, "load_dotenv"), patch.object(bot_mod, "UPLOAD_DIR", tmp_uploads):
+                    bot = AgyTelegramBot()
+                    bot.execute_prompt = AsyncMock()  # type: ignore[method-assign]
+
+                    # 4a. Rejected busy media group ignores item #2 even when queue is no longer full
+                    from handlers.messaging import _MediaGroupBatch
+
+                    bot._media_groups[(42, "grp1")] = _MediaGroupBatch(
+                        update=SimpleNamespace(), context=SimpleNamespace(), rejected_busy=True
+                    )
+                    photo_mock = SimpleNamespace(file_size=100, get_file=AsyncMock())
+                    upd_grp = SimpleNamespace(
+                        effective_user=SimpleNamespace(id=42, username="owner"),
+                        effective_chat=SimpleNamespace(id=42, type="private"),
+                        effective_message=SimpleNamespace(
+                            message_id=101,
+                            media_group_id="grp1",
+                            photo=[photo_mock],
+                            reply_text=AsyncMock(),
+                        ),
+                    )
+                    await bot.on_media(upd_grp, SimpleNamespace())
+                    photo_mock.get_file.assert_not_awaited()
+
+                    # 4b. Single-file cancelled mid-download unlinks downloaded orphan file
+                    async def _download_then_cancel(custom_path: str) -> None:
+                        Path(custom_path).write_bytes(b"payload")
+                        bot._cancel_chat_media_groups(42)
+
+                    tg_file = SimpleNamespace(download_to_drive=_download_then_cancel)
+                    doc_mock = SimpleNamespace(
+                        file_size=7,
+                        file_name="orphan.txt",
+                        get_file=AsyncMock(return_value=tg_file),
+                    )
+                    upd_single = SimpleNamespace(
+                        effective_user=SimpleNamespace(id=42, username="owner"),
+                        effective_chat=SimpleNamespace(id=42, type="private"),
+                        effective_message=SimpleNamespace(
+                            message_id=102,
+                            media_group_id=None,
+                            document=doc_mock,
+                            caption="",
+                            reply_text=AsyncMock(),
+                        ),
+                    )
+                    await bot.on_media(upd_single, SimpleNamespace())
+                    bot.execute_prompt.assert_not_awaited()
+                    leftover = list((tmp_uploads / "42").glob("*orphan.txt"))
+                    self.assertEqual(leftover, [])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,500 @@
+"""Built-in cron scheduler and atomic schedule store (`ScheduleStore`, `SchedulerMixin`)."""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import json
+import logging
+import os
+import re
+import secrets
+import time
+from contextlib import suppress
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from telegram.error import TelegramError
+
+logger = logging.getLogger("agy-telegram-bot")
+
+MAX_JOBS_PER_CHAT = 20
+MAX_SCHEDULE_PROMPT_CHARS = 2000
+
+_HHMM_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+_CRON_ALIASES: dict[str, str] = {
+    "@hourly": "0 * * * *",
+    "@daily": "0 0 * * *",
+    "@midnight": "0 0 * * *",
+    "@weekly": "0 0 * * 0",
+    "@monthly": "0 0 1 * *",
+}
+
+
+@dataclass(frozen=True)
+class CronSpec:
+    """Parsed 5-field POSIX cron schedule (`minute hour dom month dow`)."""
+
+    expr: str
+    minutes: frozenset[int]
+    hours: frozenset[int]
+    days: frozenset[int]
+    months: frozenset[int]
+    weekdays: frozenset[int]
+    dom_wildcard: bool
+    dow_wildcard: bool
+
+
+def _parse_cron_field(
+    token: str,
+    low: int,
+    high: int,
+    *,
+    is_dow: bool = False,
+) -> tuple[frozenset[int], bool]:
+    raw = token.strip()
+    if not raw:
+        raise ValueError("Cron 字段不能为空")
+    is_wild = raw == "*"
+    values: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError(f"无效的 Cron 片段: {token}")
+        step = 1
+        if "/" in part:
+            base, step_str = part.split("/", 1)
+            if not step_str.isdigit() or int(step_str) <= 0:
+                raise ValueError(f"无效的步长: {part}")
+            step = int(step_str)
+        else:
+            base = part
+        if base == "*":
+            start, end = low, high
+        elif "-" in base:
+            s_str, e_str = base.split("-", 1)
+            if not (s_str.isdigit() and e_str.isdigit()):
+                raise ValueError(f"无效的范围: {part}")
+            start, end = int(s_str), int(e_str)
+            if is_dow and end == 7:
+                end = 7
+            if start < low or end > (7 if is_dow else high) or start > end:
+                raise ValueError(f"范围越界: {part}")
+        else:
+            if not base.isdigit():
+                raise ValueError(f"无效的数字: {part}")
+            val = int(base)
+            if val < low or val > (7 if is_dow else high):
+                raise ValueError(f"数值越界: {part}")
+            start, end = val, val
+        for v in range(start, end + 1, step):
+            values.add(0 if (is_dow and v == 7) else v)
+    if not values:
+        raise ValueError(f"Cron 字段未匹配任何值: {token}")
+    return frozenset(values), is_wild
+
+
+def normalize_cron_expr(raw: str) -> str:
+    """Normalize shorthand (`07:30`, `@daily`) or 5-field cron into canonical 5-field string."""
+    text = " ".join((raw or "").strip().split())
+    if not text:
+        raise ValueError("定时表达式不能为空")
+    low = text.lower()
+    if low in _CRON_ALIASES:
+        return _CRON_ALIASES[low]
+    hm = _HHMM_RE.fullmatch(text)
+    if hm:
+        hour = int(hm.group(1))
+        minute = int(hm.group(2))
+        return f"{minute} {hour} * * *"
+    parts = text.split()
+    if len(parts) != 5:
+        raise ValueError("定时格式需为 HH:MM（如 07:30）或 5 段 Cron（分 时 日 月 周）")
+    return " ".join(parts)
+
+
+def parse_cron_expr(raw: str) -> CronSpec:
+    """Parse and validate a cron expression (or HH:MM shorthand)."""
+    canonical = normalize_cron_expr(raw)
+    f_min, f_hour, f_dom, f_mon, f_dow = canonical.split()
+    minutes, _ = _parse_cron_field(f_min, 0, 59)
+    hours, _ = _parse_cron_field(f_hour, 0, 23)
+    days, dom_wild = _parse_cron_field(f_dom, 1, 31)
+    months, _ = _parse_cron_field(f_mon, 1, 12)
+    weekdays, dow_wild = _parse_cron_field(f_dow, 0, 6, is_dow=True)
+    return CronSpec(
+        expr=canonical,
+        minutes=minutes,
+        hours=hours,
+        days=days,
+        months=months,
+        weekdays=weekdays,
+        dom_wildcard=dom_wild,
+        dow_wildcard=dow_wild,
+    )
+
+
+def parse_cron_add_args(args: list[str]) -> tuple[CronSpec, str]:
+    """Parse `/cron add` arguments accepting either `HH:MM <prompt>`, `@alias <prompt>`, or 5-field cron."""
+    if len(args) < 2:
+        raise ValueError("用法: /cron add 07:30 <任务内容> 或 /cron add 30 7 * * * <任务内容>")
+    first = args[0].strip()
+    if _HHMM_RE.fullmatch(first) or first.lower() in _CRON_ALIASES:
+        spec = parse_cron_expr(first)
+        prompt = " ".join(args[1:]).strip()
+        if not prompt:
+            raise ValueError("请提供定时任务内容")
+        return spec, prompt
+    if len(args) >= 6:
+        try:
+            spec = parse_cron_expr(" ".join(args[:5]))
+            prompt = " ".join(args[5:]).strip()
+            if prompt:
+                return spec, prompt
+        except ValueError:
+            pass
+    # Also allow quoted 5-field cron as args[0]
+    spec = parse_cron_expr(first)
+    prompt = " ".join(args[1:]).strip()
+    if not prompt:
+        raise ValueError("请提供定时任务内容")
+    return spec, prompt
+
+
+def cron_matches(spec: CronSpec, dt: datetime) -> bool:
+    """Return True if local datetime `dt` matches the cron expression (POSIX dom/dow semantics)."""
+    if dt.minute not in spec.minutes:
+        return False
+    if dt.hour not in spec.hours:
+        return False
+    if dt.month not in spec.months:
+        return False
+    # Python weekday(): Monday=0..Sunday=6 -> POSIX cron dow: Sunday=0, Monday=1..Saturday=6
+    posix_dow = (dt.weekday() + 1) % 7
+    dom_ok = dt.day in spec.days
+    dow_ok = posix_dow in spec.weekdays
+    if spec.dom_wildcard and spec.dow_wildcard:
+        return True
+    if spec.dom_wildcard:
+        return dow_ok
+    if spec.dow_wildcard:
+        return dom_ok
+    return dom_ok or dow_ok
+
+
+def next_run_time(spec: CronSpec, after: datetime | None = None) -> datetime | None:
+    """Compute the next matching local datetime strictly after `after` (within 366 days)."""
+    base = (after or datetime.now()).replace(second=0, microsecond=0) + timedelta(minutes=1)
+    limit = base + timedelta(days=366)
+    cur = base
+    while cur <= limit:
+        if cur.month not in spec.months:
+            # Jump to 1st of next month
+            if cur.month == 12:
+                cur = cur.replace(year=cur.year + 1, month=1, day=1, hour=0, minute=0)
+            else:
+                cur = cur.replace(month=cur.month + 1, day=1, hour=0, minute=0)
+            continue
+        posix_dow = (cur.weekday() + 1) % 7
+        dom_ok = cur.day in spec.days
+        dow_ok = posix_dow in spec.weekdays
+        day_match = (
+            True
+            if (spec.dom_wildcard and spec.dow_wildcard)
+            else (dow_ok if spec.dom_wildcard else (dom_ok if spec.dow_wildcard else (dom_ok or dow_ok)))
+        )
+        if not day_match:
+            cur = (cur + timedelta(days=1)).replace(hour=0, minute=0)
+            continue
+        if cur.hour not in spec.hours:
+            cur = (cur + timedelta(hours=1)).replace(minute=0)
+            continue
+        if cur.minute in spec.minutes:
+            return cur
+        cur += timedelta(minutes=1)
+    return None
+
+
+def describe_cron_human(expr: str) -> str:
+    """Format a concise Chinese schedule label for common cron expressions."""
+    parts = expr.split()
+    if len(parts) != 5:
+        return expr
+    f_min, f_hour, f_dom, f_mon, f_dow = parts
+    if f_dom == "*" and f_mon == "*" and f_min.isdigit() and f_hour.isdigit():
+        hhmm = f"{int(f_hour):02d}:{int(f_min):02d}"
+        if f_dow == "*":
+            return f"每天 {hhmm}"
+        if f_dow in ("1-5", "1,2,3,4,5"):
+            return f"工作日 {hhmm}"
+        if f_dow in ("0,6", "6,0", "6-7"):
+            return f"周末 {hhmm}"
+    return expr
+
+
+@dataclass
+class ScheduledJob:
+    job_id: str
+    chat_id: int
+    cron: str
+    prompt: str
+    enabled: bool = True
+    created_at: float = 0.0
+    last_run_at: float | None = None
+    last_run_minute: str = ""
+    last_status: str = ""
+
+
+class ScheduleStore:
+    """Atomic 0600-protected JSON store for scheduled Telegram cron jobs."""
+
+    def __init__(self, path: Path, allowed_users: set[int] | None = None) -> None:
+        self.path = path
+        self.allowed_users = allowed_users
+        self.jobs: dict[str, ScheduledJob] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(raw, list):
+                return
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                job_id = str(item.get("job_id") or "").strip()
+                if not job_id or len(job_id) > 32:
+                    continue
+                try:
+                    chat_id = int(item.get("chat_id", 0))
+                except (TypeError, ValueError):
+                    continue
+                if self.allowed_users is not None and chat_id not in self.allowed_users:
+                    continue
+                cron_raw = str(item.get("cron") or "").strip()
+                try:
+                    spec = parse_cron_expr(cron_raw)
+                except ValueError:
+                    continue
+                prompt = str(item.get("prompt") or "").strip()
+                if not prompt:
+                    continue
+                last_run_raw = item.get("last_run_at")
+                last_run_at = (
+                    float(last_run_raw)
+                    if isinstance(last_run_raw, (int, float))
+                    else None
+                )
+                self.jobs[job_id] = ScheduledJob(
+                    job_id=job_id,
+                    chat_id=chat_id,
+                    cron=spec.expr,
+                    prompt=prompt[:MAX_SCHEDULE_PROMPT_CHARS],
+                    enabled=bool(item.get("enabled", True)),
+                    created_at=float(item.get("created_at") or 0.0),
+                    last_run_at=last_run_at,
+                    last_run_minute=str(item.get("last_run_minute") or ""),
+                    last_status=str(item.get("last_status") or ""),
+                )
+        except Exception as exc:
+            logger.warning("Failed to load schedules file %s: %s", self.path, exc)
+
+    def save(self) -> None:
+        payload = [
+            asdict(job)
+            for job in sorted(self.jobs.values(), key=lambda j: (j.created_at, j.job_id))
+        ]
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        tmp_path = self.path.with_suffix(".tmp")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lock_f:
+            with suppress(OSError):
+                os.chmod(lock_path, 0o600)
+            fcntl.flock(lock_f, fcntl.LOCK_EX)
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                with suppress(OSError):
+                    os.chmod(tmp_path, 0o600)
+                tmp_path.replace(self.path)
+            finally:
+                fcntl.flock(lock_f, fcntl.LOCK_UN)
+
+    def list_for_chat(self, chat_id: int) -> list[ScheduledJob]:
+        return sorted(
+            (j for j in self.jobs.values() if j.chat_id == chat_id),
+            key=lambda j: (j.created_at, j.job_id),
+        )
+
+    def add(self, chat_id: int, cron_expr: str, prompt: str) -> ScheduledJob:
+        if len(self.list_for_chat(chat_id)) >= MAX_JOBS_PER_CHAT:
+            raise ValueError(f"定时任务数量已达上限（最多 {MAX_JOBS_PER_CHAT} 条）")
+        spec = parse_cron_expr(cron_expr)
+        clean_prompt = prompt.strip()
+        if not clean_prompt:
+            raise ValueError("定时任务内容不能为空")
+        if len(clean_prompt) > MAX_SCHEDULE_PROMPT_CHARS:
+            raise ValueError(f"定时任务内容过长（最多 {MAX_SCHEDULE_PROMPT_CHARS} 字符）")
+        job_id = secrets.token_hex(4)
+        job = ScheduledJob(
+            job_id=job_id,
+            chat_id=chat_id,
+            cron=spec.expr,
+            prompt=clean_prompt,
+            enabled=True,
+            created_at=time.time(),
+        )
+        self.jobs[job_id] = job
+        self.save()
+        return job
+
+    def get_for_chat(self, chat_id: int, job_id: str) -> ScheduledJob | None:
+        job = self.jobs.get(job_id)
+        if job is not None and job.chat_id == chat_id:
+            return job
+        return None
+
+    def remove(self, chat_id: int, job_id: str) -> bool:
+        job = self.get_for_chat(chat_id, job_id)
+        if job is None:
+            return False
+        self.jobs.pop(job_id, None)
+        self.save()
+        return True
+
+    def toggle(self, chat_id: int, job_id: str, enabled: bool | None = None) -> ScheduledJob | None:
+        job = self.get_for_chat(chat_id, job_id)
+        if job is None:
+            return None
+        job.enabled = (not job.enabled) if enabled is None else bool(enabled)
+        self.save()
+        return job
+
+
+class _ScheduledMessageAdapter:
+    """Minimal Telegram Message adapter routing reply_text() to bot.send_message()."""
+
+    def __init__(self, bot: Any, chat_id: int) -> None:
+        self._bot = bot
+        self._chat_id = chat_id
+
+    async def reply_text(self, text: str, **kwargs: Any) -> Any:
+        return await self._bot.send_message(
+            chat_id=self._chat_id,
+            text=text,
+            **kwargs,
+        )
+
+
+class SchedulerMixin:
+    """Background cron loop and proactive scheduled-prompt execution for AgyTelegramBot."""
+
+    def _build_scheduled_update_context(
+        self: Any, chat_id: int, bot: Any
+    ) -> tuple[Any, Any]:
+        msg_adapter = _ScheduledMessageAdapter(bot, chat_id)
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=chat_id, type="private"),
+            effective_user=SimpleNamespace(id=chat_id, username="scheduler"),
+            effective_message=msg_adapter,
+        )
+        context = SimpleNamespace(bot=bot, args=[])
+        return update, context
+
+    async def _run_scheduled_job(
+        self: Any, job: ScheduledJob, *, manual: bool = False
+    ) -> None:
+        if self._shutting_down:
+            return
+        app = getattr(self, "_bot_app", None)
+        tg_bot = app.bot if app is not None else None
+        if tg_bot is None:
+            logger.warning("Skipping scheduled job %s: bot is not ready.", job.job_id)
+            return
+
+        label = describe_cron_human(job.cron)
+        prefix = (
+            f"[定时任务手动触发 · {label}]"
+            if manual
+            else f"[定时任务自动触发 · {label}]"
+        )
+        prompt = f"{prefix}\n{job.prompt}"
+        update, context = self._build_scheduled_update_context(job.chat_id, tg_bot)
+        try:
+            logger.info(
+                "Triggering scheduled job id=%s chat=%s cron=%r manual=%s",
+                job.job_id,
+                job.chat_id,
+                job.cron,
+                manual,
+            )
+            await self.execute_prompt(update, context, prompt)
+            job.last_run_at = time.time()
+            job.last_status = "ok"
+            self.schedule_store.save()
+        except Exception as exc:
+            logger.warning("Scheduled job %s failed: %s", job.job_id, exc)
+            job.last_run_at = time.time()
+            job.last_status = "error"
+            self.schedule_store.save()
+            with suppress(TelegramError):
+                await tg_bot.send_message(
+                    chat_id=job.chat_id,
+                    text=f"⚠️ 定时任务 ({job.job_id}) 执行异常: {exc}",
+                )
+
+    def _spawn_scheduled_job(
+        self: Any, job: ScheduledJob, *, manual: bool = False
+    ) -> asyncio.Task[None]:
+        task = asyncio.create_task(self._run_scheduled_job(job, manual=manual))
+        tasks: set[asyncio.Task[None]] = getattr(self, "_scheduled_job_tasks", set())
+        tasks.add(task)
+        self._scheduled_job_tasks = tasks
+        task.add_done_callback(tasks.discard)
+        return task
+
+    async def _tick_scheduler(self: Any, now: datetime | None = None) -> int:
+        """Check all enabled jobs against `now` and spawn any newly due ones."""
+        current = now or datetime.now()
+        minute_key = current.strftime("%Y-%m-%d %H:%M")
+        triggered = 0
+        for job in list(self.schedule_store.jobs.values()):
+            if not job.enabled:
+                continue
+            if job.chat_id not in self.allowed_users:
+                continue
+            if job.last_run_minute == minute_key:
+                continue
+            try:
+                spec = parse_cron_expr(job.cron)
+            except ValueError:
+                continue
+            if not cron_matches(spec, current):
+                continue
+            job.last_run_minute = minute_key
+            self.schedule_store.save()
+            self._spawn_scheduled_job(job, manual=False)
+            triggered += 1
+        return triggered
+
+    async def _scheduler_loop(self: Any) -> None:
+        """Lightweight minute-aligned background loop waking scheduled tasks."""
+        while not self._shutting_down:
+            try:
+                await self._tick_scheduler()
+                now = datetime.now()
+                # Wake shortly after next minute boundary (or at most every 20s)
+                secs_to_next_min = 60.5 - (now.second + now.microsecond / 1_000_000.0)
+                await asyncio.sleep(max(1.0, min(secs_to_next_min, 20.0)))
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("Scheduler loop error: %s", exc)
+                await asyncio.sleep(10.0)

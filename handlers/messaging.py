@@ -599,7 +599,7 @@ class MessagingMixin:
                 if key in cancelled_registry:
                     return
             batch = self._media_groups.get(key)
-            if batch is not None and batch.cancelled:
+            if batch is not None and (batch.cancelled or batch.rejected_busy):
                 return
             if queue_full:
                 if batch is None:
@@ -707,6 +707,8 @@ class MessagingMixin:
             with suppress(OSError):
                 os.chmod(dest, 0o600)
         except BadRequest as exc:
+            with suppress(OSError):
+                dest.unlink(missing_ok=True)
             if "too big" in str(exc).lower():
                 await msg.reply_text(
                     "❌ 文件超出 Telegram Bot 20 MB 下载上限，请压缩后再发送或直接在服务器路径读取。"
@@ -715,6 +717,8 @@ class MessagingMixin:
                 await msg.reply_text(f"❌ 下载附件失败: {exc}")
             return
         except (TelegramError, OSError) as exc:
+            with suppress(OSError):
+                dest.unlink(missing_ok=True)
             logger.warning("Failed to download Telegram media: %s", exc)
             await msg.reply_text(f"❌ 下载或保存附件失败: {exc}")
             return
@@ -751,6 +755,8 @@ class MessagingMixin:
             single_cancel_gen is not None
             and self._get_media_cancel_gen(chat_id) != single_cancel_gen
         ):
+            with suppress(OSError):
+                dest.unlink(missing_ok=True)
             return
 
         caption = (getattr(msg, "caption", None) or "").strip()

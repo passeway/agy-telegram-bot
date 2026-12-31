@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import py_compile
-import signal
 import sys
 import time
 from collections import defaultdict, deque
@@ -26,7 +25,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
-from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
+from telegram.error import NetworkError, TelegramError, TimedOut
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -84,6 +83,8 @@ from handlers import (
 from services import (
     PartialReplyDeliveryError,
     RedeliveryMixin,
+    SchedulerMixin,
+    ScheduleStore,
     SessionServiceMixin,
     TurnRunnerMixin,
     WorkdirNotAllowedError,
@@ -119,6 +120,7 @@ from ui import CardsMixin, _UNSET
 
 BASE_DIR = Path(__file__).resolve().parent
 STATE_FILE = BASE_DIR / "state.json"
+SCHEDULES_FILE = BASE_DIR / "schedules.json"
 AUDIT_LOG_FILE = BASE_DIR / "approval_audit.jsonl"
 RESTART_MARKER = BASE_DIR / ".restart_notify.json"
 UPLOAD_DIR = BASE_DIR / "uploads"
@@ -143,6 +145,7 @@ BOT_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand("sandbox", "开启或关闭终端沙箱"),
     BotCommand("verbose", "开启或关闭工具调用进度显示"),
     BotCommand("resume", "切换到指定历史会话"),
+    BotCommand("cron", "查看或管理定时推送任务"),
     BotCommand("restart", "安全重启机器人并加载最新代码"),
     BotCommand("help", "显示可用命令与帮助"),
 )
@@ -166,6 +169,7 @@ def _resolve_audit_log_path() -> Path | None:
 class AgyTelegramBot(
     SessionServiceMixin,
     TurnRunnerMixin,
+    SchedulerMixin,
     RedeliveryMixin,
     CardsMixin,
     CommandHandlersMixin,
@@ -300,6 +304,11 @@ class AgyTelegramBot(
         self._redelivery_tasks: dict[int, asyncio.Task[None]] = {}
         self._redelivery_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.pending_queues: dict[int, deque[_QueuedTurn]] = defaultdict(deque)
+        self.schedule_store = ScheduleStore(
+            SCHEDULES_FILE, allowed_users=self.allowed_users
+        )
+        self._scheduler_task: asyncio.Task[None] | None = None
+        self._scheduled_job_tasks: set[asyncio.Task[None]] = set()
         self._pending_cleanup_task: asyncio.Task[None] | None = None
         self._shutting_down: bool = False
         self._restart_requested: bool = False
@@ -391,6 +400,7 @@ class AgyTelegramBot(
         "agy_tg.py",
         "services/__init__.py",
         "services/redelivery.py",
+        "services/scheduler.py",
         "services/security_policy.py",
         "services/session_service.py",
         "services/turn_runner.py",
@@ -547,6 +557,7 @@ class AgyTelegramBot(
             self._schedule_prewarm(uid)
 
         self._pending_cleanup_task = asyncio.create_task(self._cleanup_stale_approvals())
+        self._scheduler_task = asyncio.create_task(self._scheduler_loop())
 
         await self._notify_restart_complete(app)
 
@@ -609,6 +620,16 @@ class AgyTelegramBot(
                 batch.flush_task.cancel()
         self._media_groups.clear()
         self.pending_queues.clear()
+        if self._scheduler_task and not self._scheduler_task.done():
+            self._scheduler_task.cancel()
+            try:
+                await self._scheduler_task
+            except asyncio.CancelledError:
+                pass
+        for task in list(self._scheduled_job_tasks):
+            if not task.done():
+                task.cancel()
+        self._scheduled_job_tasks.clear()
         if self._pending_cleanup_task and not self._pending_cleanup_task.done():
             self._pending_cleanup_task.cancel()
             try:
@@ -672,10 +693,12 @@ class AgyTelegramBot(
         app.add_handler(CommandHandler("sandbox", self.cmd_sandbox))
         app.add_handler(CommandHandler("verbose", self.cmd_verbose))
         app.add_handler(CommandHandler("resume", self.cmd_resume))
+        app.add_handler(CommandHandler("cron", self.cmd_cron))
         app.add_handler(CommandHandler("restart", self.cmd_restart))
         app.add_handler(CallbackQueryHandler(self.on_status_callback, pattern=r"^status:"))
         app.add_handler(CallbackQueryHandler(self.on_settings_callback, pattern=r"^cfg:"))
         app.add_handler(CallbackQueryHandler(self.on_resume_callback, pattern=r"^resume:"))
+        app.add_handler(CallbackQueryHandler(self.on_cron_callback, pattern=r"^cron:"))
         app.add_handler(CallbackQueryHandler(self.on_model_callback, pattern=r"^model:"))
         app.add_handler(CallbackQueryHandler(self.on_agent_callback, pattern=r"^agent:"))
         app.add_handler(CallbackQueryHandler(self.on_usage_callback, pattern=r"^usage:"))

@@ -32,6 +32,9 @@ PROTECTED_BOT_FILENAMES = frozenset(
         "state.json",
         "state.tmp",
         "state.json.lock",
+        "schedules.json",
+        "schedules.tmp",
+        "schedules.json.lock",
         "approval_audit.jsonl",
         "approval_audit.jsonl.1",
         "approval_audit.jsonl.lock",
@@ -47,6 +50,9 @@ CRITICAL_BOT_FILENAMES = frozenset(
         "state.json",
         "state.tmp",
         "state.json.lock",
+        "schedules.json",
+        "schedules.tmp",
+        "schedules.json.lock",
         "approval_audit.jsonl",
         "approval_audit.jsonl.1",
         "approval_audit.jsonl.lock",
@@ -143,16 +149,22 @@ _CRITICAL_SHELL_TARGET_RE = re.compile(
     r"""command_guard\.py|"""
     r"""audit_log\.py|"""
     r"""state\.json(?:\.lock)?|"""
+    r"""state\.tmp|"""
+    r"""schedules\.json(?:\.lock)?|"""
+    r"""schedules\.tmp|"""
     r"""approval_audit\.jsonl(?:\.1|\.lock)?|"""
     r"""install(?:-service)?\.sh|"""
     r"""agy-ipv4-bin|"""
+    r"""agy-tg|"""
     r"""\.ssh|"""
     r"""\.gemini|"""
     r"""\.aws|"""
     r"""\.kube|"""
     r"""\.gnupg|"""
+    r"""\.config/(?:gh|systemd)|"""
     r"""\.(?:bashrc|bash_profile|bash_login|profile|zshrc|zprofile|zshenv|gitconfig|netrc|npmrc|pypirc)|"""
     r"""/etc/(?:sudoers(?:\.d)?|crontab|cron\.[a-z]+|systemd)|"""
+    r"""/var/spool/cron|"""
     r"""agy-telegram-bot\.service"""
     r""")(?:$|[\s/'\"=,:;()&|<>])""",
     re.IGNORECASE,
@@ -821,7 +833,11 @@ def main() -> int:
             or tool_args.get("cmd")
             or ""
         )
-        if not bypass_sandbox and not command_touches_critical_target(cmd_line):
+        if (
+            cmd_line.strip()
+            and not bypass_sandbox
+            and not command_touches_critical_target(cmd_line)
+        ):
             emit({"decision": "allow"})
             return 0
 

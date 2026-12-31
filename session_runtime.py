@@ -490,6 +490,12 @@ class PersistentSession:
                 os.killpg(pgid, signal.SIGKILL if force else signal.SIGTERM)
             except ProcessLookupError:
                 pass
+            except OSError:
+                with suppress(ProcessLookupError, OSError):
+                    if force:
+                        self.proc.kill()
+                    else:
+                        self.proc.terminate()
             try:
                 await asyncio.wait_for(self.proc.wait(), timeout=3.0)
             except asyncio.TimeoutError:
@@ -497,6 +503,9 @@ class PersistentSession:
                     os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+                except OSError:
+                    with suppress(ProcessLookupError, OSError):
+                        self.proc.kill()
                 try:
                     await asyncio.wait_for(self.proc.wait(), timeout=2.0)
                 except asyncio.TimeoutError:

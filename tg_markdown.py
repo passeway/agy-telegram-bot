@@ -61,6 +61,12 @@ def _split_table_row(line: str) -> list[str]:
     return [cell.strip() for cell in stripped.split("|")]
 
 
+def _wrap_bold(inner: str) -> str:
+    if inner.startswith("<b>") and inner.endswith("</b>"):
+        return inner
+    return f"<b>{inner}</b>"
+
+
 def _format_table_block(table_lines: list[str]) -> str:
     """Render a Markdown table as a mobile-friendly structured Telegram blockquote."""
     if len(table_lines) < 2:
@@ -75,10 +81,10 @@ def _format_table_block(table_lines: list[str]) -> str:
     for row in body_rows:
         cells = [_format_inline(c) for c in row]
         if len(headers) == 2 and len(cells) >= 2:
-            rendered_rows.append(f"· <b>{cells[0]}</b> — {cells[1]}")
+            rendered_rows.append(f"· {_wrap_bold(cells[0])} — {cells[1]}")
         else:
             title = cells[0] if cells else ""
-            parts = [f"<b>{title}</b>"] if title else []
+            parts = [_wrap_bold(title)] if title else []
             for idx in range(1, len(cells)):
                 if not cells[idx]:
                     continue
@@ -168,11 +174,7 @@ def markdown_to_telegram_html(text: str) -> str:
         if h_match:
             level = len(h_match.group(1))
             inner = _format_inline(h_match.group(2).strip())
-            bold_inner = (
-                inner
-                if (inner.startswith("<b>") and inner.endswith("</b>"))
-                else f"<b>{inner}</b>"
-            )
+            bold_inner = _wrap_bold(inner)
             _ensure_leading_gap()
             if level == 1:
                 out_lines.append(f"▎{bold_inner}")

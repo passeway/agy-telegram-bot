@@ -50,6 +50,7 @@ class CommandHandlersMixin(ConfigCommandsMixin):
             "· /new — 开启新会话（清空上下文）\n"
             "· /stop — 立即中断当前任务\n"
             "· /resume <code>&lt;ID&gt;</code> — 恢复历史会话\n"
+            "· /cron — 查看或管理定时推送任务\n"
             "· /restart — 安全重启机器人\n\n"
             "▸ <b>状态与监控</b>\n"
             "· /status — 会话面板\n"
@@ -114,6 +115,11 @@ class CommandHandlersMixin(ConfigCommandsMixin):
                 os.killpg(os.getpgid(session.proc.pid), signal.SIGTERM)
             except ProcessLookupError:
                 pass
+            except OSError:
+                try:
+                    session.proc.terminate()
+                except OSError:
+                    pass
 
             async def _force_kill_if_stuck() -> None:
                 await asyncio.sleep(3)
@@ -122,6 +128,11 @@ class CommandHandlersMixin(ConfigCommandsMixin):
                         os.killpg(os.getpgid(session.proc.pid), signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+                    except OSError:
+                        try:
+                            session.proc.kill()
+                        except OSError:
+                            pass
 
             asyncio.create_task(_force_kill_if_stuck())
         extra_notes: list[str] = []

@@ -208,6 +208,7 @@ agy-telegram-bot/
 ├── services/
 │   ├── session_service.py        # 常驻 agy 会话管理、预热、空闲休眠与子命令遥测
 │   ├── turn_runner.py            # 轮次执行主循环、流式进度更新、压缩与结果收尾
+│   ├── scheduler.py              # 内置 Cron 定时任务调度与 0600 原子持久化
 │   ├── redelivery.py             # 分段防重复补发与 RetryAfter 限流恢复
 │   └── security_policy.py        # 声明式安全策略与热重启单向冻结
 ├── telemetry/
