@@ -727,6 +727,7 @@ class TestV141Upgrades(unittest.TestCase):
                 "HOME": tmp,
                 "INSTALL_DIR": str(work),
                 "AGY_TG_SKIP_SERVICE": "1",
+                "AGY_TG_REF": "main",  # Offline installer test: explicitly select a ref.
                 "TELEGRAM_BOT_TOKEN": "123456:TESTTOKEN",
                 "ALLOWED_USER_IDS": "42",
                 "AGY_MODE": "auto",
