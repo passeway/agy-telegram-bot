@@ -22,10 +22,13 @@ from agy_telemetry import (
     explain_command_approval_reason,
 )
 from approval_hook import (
+    READONLY_FILE_TOOLS,
     _is_truthy_arg,
     classify_protected_file_target,
+    command_touches_bot_code_target,
     command_touches_critical_target,
     extract_file_target_path,
+    extract_read_target_path,
     is_known_tool,
 )
 from audit_log import ApprovalAuditLog
@@ -450,25 +453,48 @@ class ApprovalBridge:
             )
             display_cmd = command or json.dumps(tool_args, ensure_ascii=False)[:400]
             touches_critical = command_touches_critical_target(command)
-            allow_key = (
-                None
-                if touches_critical
-                else approval_command_key(
+            touches_bot_code = (
+                not touches_critical and command_touches_bot_code_target(command)
+            )
+            if touches_critical:
+                allow_key = None
+            elif touches_bot_code:
+                allow_key = (
+                    None
+                    if (bypass_sandbox or self.require_file_approval)
+                    else BOT_CODE_SESSION_ALLOW_KEY
+                )
+            else:
+                allow_key = approval_command_key(
                     command,
                     bypass_sandbox=bypass_sandbox,
                     path_env=path_env,
                 )
-            )
             card_title = "▎<b>请求授权执行命令</b>"
-            flag_reason = (
-                "命令涉及受控敏感/安全核心路径，仅限单次授权"
-                if touches_critical
-                else explain_command_approval_reason(
+            if touches_critical:
+                flag_reason = "命令涉及受控敏感/安全核心路径，仅限单次授权"
+            elif touches_bot_code:
+                flag_reason = (
+                    "命令涉及 Bot 业务代码且请求出沙箱/全文件审批，仅限单次授权"
+                    if (bypass_sandbox or self.require_file_approval)
+                    else "命令涉及 Bot 业务代码文件（可按本会话批量放行）"
+                )
+            else:
+                flag_reason = explain_command_approval_reason(
                     command,
                     bypass_sandbox=bypass_sandbox,
                     allow_key=allow_key,
                 )
-            )
+        elif tool_name in READONLY_FILE_TOOLS:
+            read_target = extract_read_target_path(tool_args) or json.dumps(
+                tool_args, ensure_ascii=False
+            )[:400]
+            summary = f"{tool_name} 访问受控敏感凭据路径"
+            bypass_sandbox = False
+            allow_key = None
+            display_cmd = f"[{tool_name}] {read_target}"
+            card_title = "▎<b>请求授权读取敏感凭据</b>"
+            flag_reason = "命中敏感凭据/密钥路径（防提示注入外泄，仅限单次授权）"
         else:
             bypass_sandbox = False
             allow_key = None

@@ -1189,6 +1189,95 @@ class TestV141Upgrades(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_external_audit_credential_read_guard_and_bot_code_shell_parity(self) -> None:
+        import subprocess
+        import sys
+        from approval_hook import (
+            command_touches_bot_code_target,
+            is_safe_readonly_tool,
+            is_sensitive_credential_read,
+        )
+
+        # 1. Credential reads via read_file / view_file / grep_search require approval (not safe readonly)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            (fake_home / ".ssh").mkdir(parents=True)
+            (fake_home / ".gemini" / "antigravity-cli" / "brain" / "c1").mkdir(parents=True)
+            (fake_home / ".gemini" / "antigravity-cli" / "builtin" / "skills").mkdir(parents=True)
+            (fake_home / ".config" / "gh").mkdir(parents=True)
+            env_file = Path(tmp) / ".env"
+            env_file.write_text("SECRET=1\n", encoding="utf-8")
+            sym_to_env = Path(tmp) / "innocent.txt"
+            sym_to_env.symlink_to(env_file)
+
+            for sensitive in (
+                str(env_file),
+                str(sym_to_env),
+                str(fake_home / ".ssh" / "id_rsa"),
+                str(fake_home / ".gemini" / "oauth_creds.json"),
+                str(fake_home / ".config" / "gh" / "hosts.yml"),
+                "/etc/shadow",
+            ):
+                self.assertTrue(
+                    is_sensitive_credential_read({"Path": sensitive}, cwd=tmp, home_dir=fake_home),
+                    msg=sensitive,
+                )
+
+            # Ordinary files, .env.example, builtin skills, and brain scratch/logs stay auto-allowed
+            for benign in (
+                str(Path(tmp) / ".env.example"),
+                str(Path(tmp) / "README.md"),
+                str(fake_home / ".gemini" / "antigravity-cli" / "brain" / "c1" / "task.log"),
+                str(fake_home / ".gemini" / "antigravity-cli" / "builtin" / "skills" / "SKILL.md"),
+            ):
+                self.assertFalse(
+                    is_sensitive_credential_read({"Path": benign}, cwd=tmp, home_dir=fake_home),
+                    msg=benign,
+                )
+
+        self.assertFalse(is_safe_readonly_tool("read_file", {"Path": ".env"}, cwd="/root/agy-telegram-bot"))
+        self.assertTrue(is_safe_readonly_tool("read_file", {"Path": "README.md"}, cwd="/root/agy-telegram-bot"))
+
+        # 2. Subprocess hook blocks read_file(.env) and sed -i bot.py in auto+sandbox mode (fail-closed)
+        hook_script = REPO_ROOT / "approval_hook.py"
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "AGY_TG_MODE": "auto",
+            "AGY_TG_SANDBOX": "1",
+            "AGY_TG_APPROVAL_URL": "http://127.0.0.1:1/approve",
+            "AGY_TG_APPROVAL_TOKEN": "tok",
+            "AGY_TG_CHAT_ID": "42",
+        }
+        for tool_name, tool_args in (
+            ("read_file", {"Path": ".env"}),
+            ("view_file", {"AbsolutePath": "/root/.ssh/id_rsa"}),
+            ("run_command", {"CommandLine": "sed -i s/a/b/ bot.py"}),
+            ("run_command", {"CommandLine": "python3 -c 'x' handlers/commands.py"}),
+        ):
+            proc = subprocess.run(
+                [sys.executable, str(hook_script)],
+                input=json.dumps({"toolCall": {"name": tool_name, "args": tool_args}, "cwd": str(REPO_ROOT)}),
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertEqual(
+                json.loads(proc.stdout.strip())["decision"],
+                "deny",
+                msg=(tool_name, tool_args),
+            )
+        self.assertTrue(command_touches_bot_code_target("sed -i s/a/b/ bot.py"))
+        self.assertFalse(command_touches_bot_code_target("pytest tests -q"))
+
+        # 3. install.sh syntax valid and resolves release tags by default
+        proc_sh = subprocess.run(["bash", "-n", str(REPO_ROOT / "install.sh")], capture_output=True, text=True, timeout=5)
+        self.assertEqual(proc_sh.returncode, 0, msg=proc_sh.stderr)
+        install_txt = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("resolve_install_ref", install_txt)
+        self.assertIn("git ls-remote --tags", install_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

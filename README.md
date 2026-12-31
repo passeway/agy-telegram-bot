@@ -95,10 +95,11 @@ sudo bash install-service.sh
 ### 多层安全基线
 
 - **仅限本人私聊**：强制校验 `ALLOWED_USER_IDS` 且限定私聊（`chat.type == "private"` 且 `chat.id == user.id`），自动忽略任何群组与频道消息。
-- **全工具 `*` fail-closed 钩子**：`approval_hook.py` 覆盖全部工具；在 SSH 终端直接运行 `agy` 时自动退回原生 `"ask"`，不干扰本机终端体验。
+- **全工具 `*` fail-closed 钩子（含凭据读保护）**：`approval_hook.py` 覆盖全部工具；除写入/执行拦截外，`read_file` / `view_file` / `grep_search` 等只读工具访问 `.env`、`~/.ssh`、`~/.gemini`（凭据/配置）、`~/.config/gh`、`~/.aws` 等密钥路径时同样强制单次审批，阻断提示注入组合 `search_web` 外泄密钥；在 SSH 终端直接运行 `agy` 时自动退回原生 `"ask"`。
 - **受控文件双层保护（防软链逃逸）**：
-  - **安全核心 / 凭据（`critical`）**：`.env`、`hooks.json`、`approval_hook.py`、`approval_bridge.py`、`audit_log.py`、`services/security_policy.py`、`telemetry/command_guard.py`、`*.service`、`state.json`、`approval_audit.jsonl*`、启动器、`~/.gemini/`、`~/.ssh/`、`~/.bashrc`、`~/.aws/`、`~/.kube/`、`/etc/cron*` 等，**始终强制逐次单次确认**（双路径词法 + `resolve()` 校验，堵死软链降级绕过）。
-  - **Bot 业务代码（`bot_code`）**：`bot.py`、`handlers/`、`ui/`、`services/session_service.py`、`telemetry/cli_parsers.py` 等，首次修改弹出确认卡片，支持点一次「**✅ 本会话允许改业务代码**」免去后续重复弹窗（`/new`、`/cd`、`/resume` 或 `/mode` 可随时收回）。
+  - **安全核心 / 凭据（`critical`）**：`.env`、`hooks.json`、`approval_hook.py`、`approval_bridge.py`、`audit_log.py`、`services/security_policy.py`、`telemetry/command_guard.py`、`*.service`、`state.json`、`schedules.json`、`approval_audit.jsonl*`、启动器、`~/.gemini/`、`~/.ssh/`、`~/.bashrc`、`~/.aws/`、`~/.kube/`、`~/.config/gh/`、`/etc/cron*` 等，**始终强制逐次单次确认**（双路径词法 + `resolve()` 校验，堵死软链降级绕过）。
+  - **Bot 业务代码（`bot_code`）**：`bot.py`、`handlers/`、`ui/`、`services/`、`telemetry/` 等，无论通过文件工具还是 `run_command` 涉及业务代码均首次弹窗确认，支持点一次「**✅ 本会话允许改业务代码**」免去后续重复弹窗（`/new`、`/cd`、`/resume` 或 `/mode` 可随时收回）。
+- **理性安全边界说明**：`auto + --sandbox` 依赖 OS 级沙箱断网与路径护栏防止误操作，但正则本身无法防住针对 Shell 的恶意字符串混淆或脚本拼接（如 `cat .e''nv`、`python3 -c`）；**若频繁处理高风险外部不可信网页/附件并要求对抗级防护，请切换至 `accept-edits` 模式**（所有 `run_command` 一律走 Telegram 人工审批）。
 - **无沙箱不裸奔**：默认锁定 `ALLOW_SANDBOX_OFF=false`；即便在 `auto` 模式下，如果沙箱被关闭，也会自动退回逐条审批 `run_command`。
 - **热重启防降级冻结**：在 Telegram 内执行 `/restart` 时，10 项安全基线配置（`PATH`、`ALLOWED_USER_IDS`、`AGY_BIN`、`ALLOWED_WORKDIRS`、`ALLOW_UNSAFE_MODE`、`ALLOW_SANDBOX_OFF`、`REQUIRE_APPROVAL_HOOK`、`AGY_REQUIRE_FILE_APPROVAL`、`AGY_DENY_UNKNOWN_TOOLS`、`AGY_STRICT_ENV`）全部受声明式单向冻结保护，无法通过热重启提权或降级。
 - **强烈建议开启 Telegram 两步验证（2FA）**：为你的 Telegram 账号开启两步验证密码与客户端锁屏密码。
@@ -127,6 +128,7 @@ sudo bash install-service.sh
 | `/status` | 打开综合会话仪表盘（3×2 按钮一键直达上下文、额度、模型、历史、权限开关） |
 | `/context` | 查看 Token 占用、缓存命中率与累计消耗（内置一键压缩按钮） |
 | `/usage` | 并发查询 5 小时 / 每周额度、重置倒计时与 AI Credits 余额 |
+| `/cron [add\|del\|on\|off\|run ...]` | 管理内置定时推送任务（支持 `07:30` 简写与标准 5 段 Cron，内置防重叠与一键试跑） |
 | `/restart [force]` | 执行全模块语法预检、冲洗未送达回复并安全热重启机器人 |
 | `/help` | 显示可用命令速查 |
 

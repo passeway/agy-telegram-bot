@@ -7,7 +7,6 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 from agy_telemetry import format_credits_value
 from bot import (
@@ -19,15 +18,12 @@ from bot import (
     estimate_context_window,
     format_agy_usage_output,
     format_context_report,
-    format_empty_turn_fallback,
-    format_memory_report,
     format_resume_report,
     format_tokens,
     format_turn_footer,
     group_models_by_family,
     has_explicit_effort_suffix,
     is_valid_conversation_id,
-    is_valid_model_spec,
     list_recent_sessions,
     load_dotenv,
     normalize_passthrough_command,
@@ -35,7 +31,6 @@ from bot import (
     parse_agy_models_output,
     parse_env_models,
     read_context_stats,
-    read_memory_snapshot,
     sanitize_upload_filename,
 )
 from stream_parser import StreamState
@@ -356,13 +351,26 @@ class TestBotHelpers(unittest.TestCase):
         self.assertIn("https://antigravity.google/g1-upgrade", rendered_with_credits)
 
     def test_approval_command_key(self) -> None:
+        import shutil
+        from unittest.mock import patch
+
         self.assertEqual(approval_command_key("free -h"), "free -h")
         self.assertEqual(approval_command_key("/usr/bin/df -h"), "df -h")
         self.assertIsNone(approval_command_key("git status -s"))
-        self.assertEqual(
-            approval_command_key("systemctl status agy-telegram-bot"),
-            "systemctl status agy-telegram-bot",
-        )
+        if shutil.which("systemctl"):
+            self.assertEqual(
+                approval_command_key("systemctl status agy-telegram-bot"),
+                "systemctl status agy-telegram-bot",
+            )
+        else:
+            with patch(
+                "telemetry.command_guard._resolve_trusted_command_path",
+                return_value=Path("/usr/bin/systemctl"),
+            ):
+                self.assertEqual(
+                    approval_command_key("systemctl status agy-telegram-bot"),
+                    "systemctl status agy-telegram-bot",
+                )
         self.assertIsNone(approval_command_key("free -h && rm -rf /tmp/x"))
         self.assertIsNone(approval_command_key("df -h | grep /"))
         self.assertIsNone(approval_command_key("bash -c 'free -h'"))

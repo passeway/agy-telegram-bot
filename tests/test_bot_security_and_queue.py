@@ -5,41 +5,15 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from agy_telemetry import format_credits_value
 from bot import (
     AgyTelegramBot,
     BotStateStore,
     ChatConfig,
-    _readline_safe,
-    approval_command_key,
-    estimate_context_window,
-    format_agy_usage_output,
-    format_context_report,
-    format_empty_turn_fallback,
-    format_memory_report,
-    format_resume_report,
-    format_tokens,
-    format_turn_footer,
-    group_models_by_family,
-    has_explicit_effort_suffix,
-    is_valid_conversation_id,
-    is_valid_model_spec,
-    list_recent_sessions,
     load_dotenv,
-    normalize_passthrough_command,
-    parse_agy_credits_output,
-    parse_agy_models_output,
-    parse_env_models,
-    read_context_stats,
-    read_memory_snapshot,
-    sanitize_upload_filename,
 )
-from stream_parser import StreamState
-from tg_markdown import markdown_to_telegram_html, split_markdown_chunks
 
 
 

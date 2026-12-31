@@ -1,1 +1,1 @@
-python-telegram-bot[socks]>=21.0,<23.0
+python-telegram-bot[socks]==22.8

@@ -7,7 +7,22 @@ set -euo pipefail
 #   INSTALL_DIR=/opt/agy-telegram-bot bash install.sh
 
 REPO_URL="${AGY_TG_REPO_URL:-https://github.com/passeway/agy-telegram-bot.git}"
-BRANCH="${AGY_TG_BRANCH:-main}"
+REF="${AGY_TG_REF:-${AGY_TG_BRANCH:-}}"
+
+resolve_install_ref() {
+  if [[ -n "${REF}" ]]; then
+    printf '%s' "${REF}"
+    return 0
+  fi
+  local latest_tag=""
+  latest_tag="$(git ls-remote --tags --refs --sort=-v:refname "${REPO_URL}" 'v*' 2>/dev/null \
+    | head -n 1 | sed 's|.*refs/tags/||' || true)"
+  if [[ -n "${latest_tag}" ]]; then
+    printf '%s' "${latest_tag}"
+  else
+    printf '%s' "main"
+  fi
+}
 
 info()  { printf '\033[1;34m[INFO]\033[0m %s\n' "$*"; }
 ok()    { printf '\033[1;32m[ OK ]\033[0m %s\n' "$*"; }
@@ -72,24 +87,32 @@ else
 fi
 
 # ---------------- 3. Clone or Update Repository ----------------
+TARGET_REF="$(resolve_install_ref)"
 if [[ -d "${TARGET_DIR}/.git" ]]; then
   info "检测到已有仓库: ${TARGET_DIR}"
   if [[ -z "$(git -C "${TARGET_DIR}" status --porcelain 2>/dev/null || true)" ]]; then
-    info "拉取最新代码 (${BRANCH})..."
-    if git -C "${TARGET_DIR}" pull --ff-only origin "${BRANCH}"; then
-      ok "代码已更新至最新版本"
+    info "同步稳定版本 (${TARGET_REF})..."
+    if [[ "${TARGET_REF}" == v* ]]; then
+      if git -C "${TARGET_DIR}" fetch --tags --depth=1 origin "refs/tags/${TARGET_REF}:refs/tags/${TARGET_REF}" \
+        && git -C "${TARGET_DIR}" checkout -q "tags/${TARGET_REF}"; then
+        ok "代码已切换至发布版本 ${TARGET_REF}"
+      else
+        warn "拉取标签 ${TARGET_REF} 失败，继续使用当前本地代码"
+      fi
+    elif git -C "${TARGET_DIR}" pull --ff-only origin "${TARGET_REF}"; then
+      ok "代码已更新至 ${TARGET_REF}"
     else
       warn "git pull 失败，继续使用当前本地代码"
     fi
   else
-    warn "检测到本地未提交改动，跳过自动 git pull 以保护本地修改"
+    warn "检测到本地未提交改动，跳过自动更新以保护本地修改"
   fi
 elif [[ -d "${TARGET_DIR}" && -f "${TARGET_DIR}/bot.py" ]]; then
   info "使用已有项目目录: ${TARGET_DIR}"
 else
-  info "克隆仓库到 ${TARGET_DIR}..."
-  git clone --depth=1 --branch "${BRANCH}" "${REPO_URL}" "${TARGET_DIR}"
-  ok "代码拉取完成"
+  info "克隆仓库 (${TARGET_REF}) 到 ${TARGET_DIR}..."
+  git clone --depth=1 --branch "${TARGET_REF}" "${REPO_URL}" "${TARGET_DIR}"
+  ok "代码拉取完成 (${TARGET_REF})"
 fi
 
 # ---------------- 4. Setup Python Virtual Environment ----------------

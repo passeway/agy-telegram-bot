@@ -21,7 +21,6 @@ from services.scheduler import (
     describe_cron_human,
     next_run_time,
     parse_cron_add_args,
-    parse_cron_expr,
 )
 from session_runtime import (
     is_valid_agent_spec,
@@ -765,7 +764,12 @@ class ConfigCommandsMixin:
                     parse_mode=ParseMode.HTML,
                 )
                 return
-            self._spawn_scheduled_job(job, manual=True)
+            if self._spawn_scheduled_job(job, manual=True) is None:
+                await update.effective_message.reply_text(
+                    f"⏳ 定时任务 <code>{_h(job.job_id)}</code> 当前正在运行或排队中，请稍候。",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
             await update.effective_message.reply_text(
                 f"▶️ 已触发定时任务 <code>{_h(job.job_id)}</code>，执行结果将直接发送至此对话。",
                 parse_mode=ParseMode.HTML,
@@ -823,7 +827,9 @@ class ConfigCommandsMixin:
             if job is None:
                 await query.answer("任务不存在或已删除", show_alert=True)
                 return
-            self._spawn_scheduled_job(job, manual=True)
+            if self._spawn_scheduled_job(job, manual=True) is None:
+                await query.answer("⏳ 该任务当前正在运行或排队中", show_alert=True)
+                return
             await query.answer("▶️ 已触发执行，结果将直接发回此对话")
             return
         await query.answer()

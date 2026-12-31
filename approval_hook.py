@@ -69,13 +69,9 @@ PROTECTED_BOT_SUFFIXES = frozenset(
 CRITICAL_BOT_SUFFIXES = frozenset(
     {".pyc", ".pyo", ".pyd", ".so", ".pth", ".sh"}
 )
-SAFE_READONLY_TOOLS = frozenset(
+READONLY_FILE_TOOLS = frozenset(
     {
         "read_file",
-        "search_web",
-        "update_steps",
-        "ask_question",
-        "send_message",
         "view_file",
         "view_file_outline",
         "view_code_item",
@@ -83,6 +79,51 @@ SAFE_READONLY_TOOLS = frozenset(
         "find_by_name",
         "grep_search",
     }
+)
+SAFE_READONLY_TOOLS = frozenset(
+    {
+        "search_web",
+        "update_steps",
+        "ask_question",
+        "send_message",
+    }
+) | READONLY_FILE_TOOLS
+READ_TARGET_PATH_KEYS: tuple[str, ...] = (
+    "Path",
+    "path",
+    "AbsolutePath",
+    "DirectoryPath",
+    "SearchPath",
+    "SearchDirectory",
+    "TargetFile",
+    "file_path",
+    "FilePath",
+    "target_path",
+    "Destination",
+)
+_CREDENTIAL_READ_HOME_DIRS: tuple[tuple[str, ...], ...] = (
+    (".ssh",),
+    (".aws",),
+    (".kube",),
+    (".gnupg",),
+    (".config", "gh"),
+)
+_CREDENTIAL_READ_HOME_FILES = frozenset(
+    {
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+    }
+)
+_CREDENTIAL_READ_SYSTEM_PATHS: tuple[str, ...] = (
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+)
+_GEMINI_SAFE_READ_SUBDIRS: tuple[tuple[str, ...], ...] = (
+    ("antigravity-cli", "brain"),
+    ("antigravity-cli", "builtin"),
 )
 KNOWN_APPROVAL_TOOLS = frozenset(
     {
@@ -171,6 +212,29 @@ _CRITICAL_SHELL_TARGET_RE = re.compile(
 )
 
 
+_BOT_CODE_SHELL_TARGET_RE = re.compile(
+    r"""(?:^|[\s/'\"=,:;()&|<>])("""
+    r"""bot\.py|"""
+    r"""session_runtime\.py|"""
+    r"""agy_telemetry\.py|"""
+    r"""stream_parser\.py|"""
+    r"""tg_markdown\.py|"""
+    r"""diagnostics\.py|"""
+    r"""agy_tg\.py|"""
+    r"""(?:handlers|services|telemetry|ui)/[A-Za-z0-9_./-]*"""
+    r""")(?:$|[\s/'\"=,:;()&|<>])""",
+    re.IGNORECASE,
+)
+
+
+def command_touches_bot_code_target(command: str) -> bool:
+    """Return True if a shell command targets Bot application code files."""
+    text = (command or "").strip()
+    if not text:
+        return False
+    return bool(_BOT_CODE_SHELL_TARGET_RE.search(text))
+
+
 def command_touches_critical_target(command: str) -> bool:
     """Return True if a shell command references security-critical configs, credentials, or hook files."""
     text = (command or "").strip()
@@ -248,9 +312,75 @@ def resolve_approval_timeout(
     return max(MIN_APPROVAL_TIMEOUT, min(MAX_APPROVAL_TIMEOUT, parsed))
 
 
-def is_safe_readonly_tool(tool_name: str, tool_args: dict[str, Any]) -> bool:
-    """Return True only for built-in read-only/UI tools that never mutate state or run code."""
+def extract_read_target_path(tool_args: dict[str, Any]) -> str:
+    """Extract target path from read/search/list tools."""
+    if not isinstance(tool_args, dict):
+        return ""
+    for key in READ_TARGET_PATH_KEYS:
+        val = tool_args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def is_sensitive_credential_read(
+    tool_args: dict[str, Any],
+    cwd: str,
+    *,
+    home_dir: Path | None = None,
+) -> bool:
+    """Return True if a read-only file/search tool targets sensitive credentials or secrets."""
+    raw_path = extract_read_target_path(tool_args)
+    if not raw_path:
+        return False
+
+    base_cwd = Path(cwd) if cwd else Path.cwd()
+    candidate = Path(raw_path).expanduser()
+    if not candidate.is_absolute():
+        candidate = base_cwd / candidate
+
+    lexical = Path(os.path.normpath(str(candidate)))
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return True
+    target_paths = (lexical, resolved)
+
+    home = home_dir if home_dir is not None else Path.home()
+    home_variants = _path_variants(home)
+    gemini_variants = _path_variants(home / ".gemini")
+    gemini_safe_dirs: list[Path] = []
+    for gdir in gemini_variants:
+        for rel in _GEMINI_SAFE_READ_SUBDIRS:
+            gemini_safe_dirs.extend(_path_variants(gdir.joinpath(*rel)))
+
+    cred_dirs: list[Path] = []
+    for rel_parts in _CREDENTIAL_READ_HOME_DIRS:
+        cred_dirs.extend(_path_variants(home.joinpath(*rel_parts)))
+    for sys_path_str in _CREDENTIAL_READ_SYSTEM_PATHS:
+        cred_dirs.extend(_path_variants(Path(sys_path_str)))
+
+    for target in target_paths:
+        fname = target.name
+        if fname == ".env" or (fname.startswith(".env.") and fname != ".env.example"):
+            return True
+        if any(_is_same_or_under(target, cdir) for cdir in cred_dirs):
+            return True
+        if target.parent in home_variants and fname in _CREDENTIAL_READ_HOME_FILES:
+            return True
+        if any(_is_same_or_under(target, gdir) for gdir in gemini_variants):
+            if not any(_is_same_or_under(target, sdir) for sdir in gemini_safe_dirs):
+                return True
+    return False
+
+
+def is_safe_readonly_tool(
+    tool_name: str, tool_args: dict[str, Any], cwd: str = ""
+) -> bool:
+    """Return True only for built-in read-only/UI tools that never mutate state or read credentials."""
     name = (tool_name or "").strip()
+    if name in READONLY_FILE_TOOLS:
+        return not is_sensitive_credential_read(tool_args, cwd)
     if name in SAFE_READONLY_TOOLS:
         return True
     if name == "manage_task":
@@ -810,13 +940,13 @@ def main() -> int:
     cwd = str(hook_input.get("cwd") or "")
     conversation_id = str(hook_input.get("conversationId") or "")
 
-    # Safe built-in read-only / UI tools pass without confirmation popup.
-    if is_safe_readonly_tool(tool_name, tool_args):
+    # Safe built-in read-only / UI tools pass without confirmation popup (except credential reads).
+    if is_safe_readonly_tool(tool_name, tool_args, cwd=cwd):
         emit({"decision": "allow"})
         return 0
 
     # In official-aligned `auto` + `--sandbox` mode, delegate sandboxed `run_command` to agy's native
-    # auto/sandbox engine while continuing to gate BypassSandbox, commands referencing critical files,
+    # auto/sandbox engine while continuing to gate BypassSandbox, commands referencing critical/bot_code files,
     # sensitive file edits, and high-risk/MCP tools.
     tg_mode = os.environ.get("AGY_TG_MODE", "").strip().lower()
     tg_sandbox = os.environ.get("AGY_TG_SANDBOX", "").strip() == "1"
@@ -837,6 +967,7 @@ def main() -> int:
             cmd_line.strip()
             and not bypass_sandbox
             and not command_touches_critical_target(cmd_line)
+            and not command_touches_bot_code_target(cmd_line)
         ):
             emit({"decision": "allow"})
             return 0

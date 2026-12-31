@@ -225,6 +225,69 @@ class TestSchedulerBotIntegration(unittest.TestCase):
                 msg=fname,
             )
 
+    def test_cron_edge_cases_step_wildcard_unreachable_and_overlap_guard(self) -> None:
+        # 1. `5/15` expands to 5, 20, 35, 50 (not just {5})
+        spec_step = parse_cron_expr("5/15 * * * *")
+        self.assertEqual(spec_step.minutes, frozenset({5, 20, 35, 50}))
+
+        # 2. `*/2` is treated as wildcard so `0 9 */2 * 1` means odd-day Mondays (AND, not OR)
+        spec_dom_step = parse_cron_expr("0 9 */2 * 1")
+        self.assertTrue(spec_dom_step.dom_wildcard)
+        self.assertFalse(spec_dom_step.dow_wildcard)
+        # 2026-12-28 is Monday (day 28 = even -> should NOT match */2)
+        self.assertFalse(cron_matches(spec_dom_step, datetime(2026, 12, 28, 9, 0)))
+        # 2026-12-21 is Monday (day 21 = odd -> matches both */2 and Monday)
+        self.assertTrue(cron_matches(spec_dom_step, datetime(2026, 12, 21, 9, 0)))
+        # 2026-12-23 is Wednesday (day 23 = odd -> NOT Monday -> should NOT match)
+        self.assertFalse(cron_matches(spec_dom_step, datetime(2026, 12, 23, 9, 0)))
+
+        # 3. Impossible date (Feb 31) rejected on add; leap day Feb 29 accepted
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ScheduleStore(Path(tmp) / "schedules.json", allowed_users={42})
+            with self.assertRaises(ValueError):
+                store.add(42, "0 0 31 2 *", "不可能的日期")
+            leap_job = store.add(42, "0 0 29 2 *", "闰年任务")
+            self.assertEqual(leap_job.cron, "0 0 29 2 *")
+
+        # 4. Accurate last_status when busy/queue-full and overlap guard prevents stacking
+        async def _run() -> None:
+            with patch.object(bot_mod, "load_dotenv"):
+                bot = AgyTelegramBot()
+            bot._bot_app = SimpleNamespace(
+                bot=SimpleNamespace(send_message=AsyncMock())
+            )
+            job = bot.schedule_store.add(42, "* * * * *", "每分钟巡检")
+
+            # 4a. Queue full -> skipped_busy (NOT "ok"), execute_prompt NOT called
+            bot.running_chats.add(42)
+            for idx in range(3):
+                bot.pending_queues[42].append(
+                    SimpleNamespace(prompt=f"user-{idx}", retired=False)
+                )
+            bot.execute_prompt = AsyncMock()  # type: ignore[method-assign]
+            await bot._run_scheduled_job(job, manual=False)
+            self.assertEqual(job.last_status, "skipped_busy")
+            bot.execute_prompt.assert_not_awaited()
+
+            # 4b. Busy with room in queue -> records "queued" (NOT "ok"), and next minute skips overlap!
+            bot.pending_queues[42].clear()
+
+            async def _fake_enqueue(update: object, context: object, prompt: str) -> None:
+                bot.pending_queues[42].append(SimpleNamespace(prompt=prompt, retired=False))
+
+            bot.execute_prompt = _fake_enqueue  # type: ignore[method-assign]
+            await bot._run_scheduled_job(job, manual=False)
+            self.assertEqual(job.last_status, "queued")
+            self.assertEqual(len(bot.pending_queues[42]), 1)
+
+            # Next minute tick sees same job still queued -> skips overlap instead of stacking!
+            triggered = await bot._tick_scheduler(now=datetime(2026, 12, 31, 8, 1, 5))
+            self.assertEqual(triggered, 0)
+            self.assertEqual(job.last_status, "skipped_running")
+            self.assertEqual(len(bot.pending_queues[42]), 1)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

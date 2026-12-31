@@ -5,8 +5,6 @@ from stream_parser import StreamState
 from agy_telemetry import (
     approval_command_key,
     group_models_by_family,
-    ModelVariant,
-    ModelFamily,
     EFFORT_TIER_META,
     EFFORT_FLAG_OPTIONS,
 )
@@ -165,8 +163,20 @@ class TestApprovalCommandKey:
         assert approval_command_key("git log --oneline") is None
 
     def test_systemctl_subcommand(self):
-        assert approval_command_key("systemctl status nginx") == "systemctl status nginx"
-        assert approval_command_key("systemctl restart nginx") is None
+        import shutil
+        from pathlib import Path
+        from unittest.mock import patch
+
+        if shutil.which("systemctl"):
+            assert approval_command_key("systemctl status nginx") == "systemctl status nginx"
+            assert approval_command_key("systemctl restart nginx") is None
+        else:
+            with patch(
+                "telemetry.command_guard._resolve_trusted_command_path",
+                return_value=Path("/usr/bin/systemctl"),
+            ):
+                assert approval_command_key("systemctl status nginx") == "systemctl status nginx"
+                assert approval_command_key("systemctl restart nginx") is None
 
     def test_docker_subcommand_requires_per_call_approval(self):
         assert approval_command_key("docker ps -a") is None
@@ -217,8 +227,20 @@ class TestApprovalCommandKey:
         assert approval_command_key("gh status") is None
         assert approval_command_key("gh pr merge 1") is None
         assert approval_command_key("gh -R owner/repo repo delete") is None
-        assert approval_command_key("journalctl -u agy-telegram-bot -n 20") == "journalctl -u agy-telegram-bot -n 20"
-        assert approval_command_key("journalctl --vacuum-size=10M") is None
+        import shutil
+        from pathlib import Path
+        from unittest.mock import patch
+
+        if shutil.which("journalctl"):
+            assert approval_command_key("journalctl -u agy-telegram-bot -n 20") == "journalctl -u agy-telegram-bot -n 20"
+            assert approval_command_key("journalctl --vacuum-size=10M") is None
+        else:
+            with patch(
+                "telemetry.command_guard._resolve_trusted_command_path",
+                return_value=Path("/usr/bin/journalctl"),
+            ):
+                assert approval_command_key("journalctl -u agy-telegram-bot -n 20") == "journalctl -u agy-telegram-bot -n 20"
+                assert approval_command_key("journalctl --vacuum-size=10M") is None
 
     def test_versioned_interpreters_and_wrappers_return_none(self):
         assert approval_command_key("python3.12 script.py") is None

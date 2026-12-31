@@ -820,18 +820,42 @@ class TestModularProtectedFiles(unittest.TestCase):
         # Genuine read-only system commands on trusted PATH return exact normalized command keys
         self.assertEqual(approval_command_key("ls -la", path_env="/usr/bin:/bin"), "ls -la")
         self.assertEqual(approval_command_key("/usr/bin/ls -la"), "ls -la")
-        self.assertEqual(
-            approval_command_key("ss -tlnp", path_env="/usr/sbin:/usr/bin:/bin"),
-            "ss -tlnp",
-        )
-        self.assertEqual(
-            approval_command_key("systemctl status agy-telegram-bot", path_env="/usr/bin:/bin"),
-            "systemctl status agy-telegram-bot",
-        )
-        self.assertEqual(
-            approval_command_key("journalctl -u agy-telegram-bot -n 20", path_env="/usr/bin:/bin"),
-            "journalctl -u agy-telegram-bot -n 20",
-        )
+        import shutil
+        from unittest.mock import patch
+
+        if shutil.which("ss"):
+            self.assertEqual(
+                approval_command_key("ss -tlnp", path_env="/usr/sbin:/usr/bin:/bin"),
+                "ss -tlnp",
+            )
+        if shutil.which("systemctl"):
+            self.assertEqual(
+                approval_command_key("systemctl status agy-telegram-bot", path_env="/usr/bin:/bin"),
+                "systemctl status agy-telegram-bot",
+            )
+        else:
+            with patch(
+                "telemetry.command_guard._resolve_trusted_command_path",
+                return_value=Path("/usr/bin/systemctl"),
+            ):
+                self.assertEqual(
+                    approval_command_key("systemctl status agy-telegram-bot", path_env="/usr/bin:/bin"),
+                    "systemctl status agy-telegram-bot",
+                )
+        if shutil.which("journalctl"):
+            self.assertEqual(
+                approval_command_key("journalctl -u agy-telegram-bot -n 20", path_env="/usr/bin:/bin"),
+                "journalctl -u agy-telegram-bot -n 20",
+            )
+        else:
+            with patch(
+                "telemetry.command_guard._resolve_trusted_command_path",
+                return_value=Path("/usr/bin/journalctl"),
+            ):
+                self.assertEqual(
+                    approval_command_key("journalctl -u agy-telegram-bot -n 20", path_env="/usr/bin:/bin"),
+                    "journalctl -u agy-telegram-bot -n 20",
+                )
 
         # Item 1 regressions: &, ${, $, (), \r, oversized commands rejected; different args never share session allowlist
         for bypass_cmd in (

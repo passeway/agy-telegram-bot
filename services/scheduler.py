@@ -58,14 +58,18 @@ def _parse_cron_field(
     raw = token.strip()
     if not raw:
         raise ValueError("Cron 字段不能为空")
-    is_wild = raw == "*"
+    parts = [p.strip() for p in raw.split(",")]
+    # Vixie/POSIX cron treats bare `*` and stepped wildcard `*/n` as wildcard fields
+    # (so `*/2` combined with an explicit weekday uses AND rather than OR).
+    is_wild = all(p == "*" or p.startswith("*/") for p in parts)
     values: set[int] = set()
-    for part in raw.split(","):
-        part = part.strip()
+    max_val = 7 if is_dow else high
+    for part in parts:
         if not part:
             raise ValueError(f"无效的 Cron 片段: {token}")
         step = 1
-        if "/" in part:
+        has_step = "/" in part
+        if has_step:
             base, step_str = part.split("/", 1)
             if not step_str.isdigit() or int(step_str) <= 0:
                 raise ValueError(f"无效的步长: {part}")
@@ -79,17 +83,17 @@ def _parse_cron_field(
             if not (s_str.isdigit() and e_str.isdigit()):
                 raise ValueError(f"无效的范围: {part}")
             start, end = int(s_str), int(e_str)
-            if is_dow and end == 7:
-                end = 7
-            if start < low or end > (7 if is_dow else high) or start > end:
+            if start < low or end > max_val or start > end:
                 raise ValueError(f"范围越界: {part}")
         else:
             if not base.isdigit():
                 raise ValueError(f"无效的数字: {part}")
             val = int(base)
-            if val < low or val > (7 if is_dow else high):
+            if val < low or val > max_val:
                 raise ValueError(f"数值越界: {part}")
-            start, end = val, val
+            start = val
+            # Standard cron `5/15` means `5-59/15` (from value through field max)
+            end = max_val if has_step else val
         for v in range(start, end + 1, step):
             values.add(0 if (is_dow and v == 7) else v)
     if not values:
@@ -164,6 +168,16 @@ def parse_cron_add_args(args: list[str]) -> tuple[CronSpec, str]:
     return spec, prompt
 
 
+def _day_matches(spec: CronSpec, dt: datetime) -> bool:
+    """Apply standard Vixie/POSIX dom/dow matching (AND if either is wildcard, OR if both restricted)."""
+    posix_dow = (dt.weekday() + 1) % 7
+    dom_ok = dt.day in spec.days
+    dow_ok = posix_dow in spec.weekdays
+    if spec.dom_wildcard or spec.dow_wildcard:
+        return dom_ok and dow_ok
+    return dom_ok or dow_ok
+
+
 def cron_matches(spec: CronSpec, dt: datetime) -> bool:
     """Return True if local datetime `dt` matches the cron expression (POSIX dom/dow semantics)."""
     if dt.minute not in spec.minutes:
@@ -172,23 +186,13 @@ def cron_matches(spec: CronSpec, dt: datetime) -> bool:
         return False
     if dt.month not in spec.months:
         return False
-    # Python weekday(): Monday=0..Sunday=6 -> POSIX cron dow: Sunday=0, Monday=1..Saturday=6
-    posix_dow = (dt.weekday() + 1) % 7
-    dom_ok = dt.day in spec.days
-    dow_ok = posix_dow in spec.weekdays
-    if spec.dom_wildcard and spec.dow_wildcard:
-        return True
-    if spec.dom_wildcard:
-        return dow_ok
-    if spec.dow_wildcard:
-        return dom_ok
-    return dom_ok or dow_ok
+    return _day_matches(spec, dt)
 
 
 def next_run_time(spec: CronSpec, after: datetime | None = None) -> datetime | None:
-    """Compute the next matching local datetime strictly after `after` (within 366 days)."""
+    """Compute the next matching local datetime strictly after `after` (within 4 years for leap days)."""
     base = (after or datetime.now()).replace(second=0, microsecond=0) + timedelta(minutes=1)
-    limit = base + timedelta(days=366)
+    limit = base + timedelta(days=366 * 4)
     cur = base
     while cur <= limit:
         if cur.month not in spec.months:
@@ -198,15 +202,7 @@ def next_run_time(spec: CronSpec, after: datetime | None = None) -> datetime | N
             else:
                 cur = cur.replace(month=cur.month + 1, day=1, hour=0, minute=0)
             continue
-        posix_dow = (cur.weekday() + 1) % 7
-        dom_ok = cur.day in spec.days
-        dow_ok = posix_dow in spec.weekdays
-        day_match = (
-            True
-            if (spec.dom_wildcard and spec.dow_wildcard)
-            else (dow_ok if spec.dom_wildcard else (dom_ok if spec.dow_wildcard else (dom_ok or dow_ok)))
-        )
-        if not day_match:
+        if not _day_matches(spec, cur):
             cur = (cur + timedelta(days=1)).replace(hour=0, minute=0)
             continue
         if cur.hour not in spec.hours:
@@ -337,6 +333,8 @@ class ScheduleStore:
         if len(self.list_for_chat(chat_id)) >= MAX_JOBS_PER_CHAT:
             raise ValueError(f"定时任务数量已达上限（最多 {MAX_JOBS_PER_CHAT} 条）")
         spec = parse_cron_expr(cron_expr)
+        if next_run_time(spec) is None:
+            raise ValueError("该定时表达式不会匹配任何有效日期（例如 2 月 31 日），请检查后重试")
         clean_prompt = prompt.strip()
         if not clean_prompt:
             raise ValueError("定时任务内容不能为空")
@@ -408,51 +406,110 @@ class SchedulerMixin:
         context = SimpleNamespace(bot=bot, args=[])
         return update, context
 
+    def _is_scheduled_job_inflight(self: Any, job: ScheduledJob) -> bool:
+        """Return True if this scheduled job is currently running or already waiting in pending_queues."""
+        active_ids: set[str] = getattr(self, "_active_scheduled_job_ids", set())
+        if job.job_id in active_ids:
+            return True
+        pending_q = self.pending_queues.get(job.chat_id)
+        if pending_q:
+            suffix = f"\n{job.prompt}"
+            for item in pending_q:
+                if (
+                    not getattr(item, "retired", False)
+                    and str(getattr(item, "prompt", "")).startswith("[定时任务")
+                    and str(getattr(item, "prompt", "")).endswith(suffix)
+                ):
+                    return True
+        return False
+
     async def _run_scheduled_job(
         self: Any, job: ScheduledJob, *, manual: bool = False
     ) -> None:
-        if self._shutting_down:
-            return
-        app = getattr(self, "_bot_app", None)
-        tg_bot = app.bot if app is not None else None
-        if tg_bot is None:
-            logger.warning("Skipping scheduled job %s: bot is not ready.", job.job_id)
-            return
-
-        label = describe_cron_human(job.cron)
-        prefix = (
-            f"[定时任务手动触发 · {label}]"
-            if manual
-            else f"[定时任务自动触发 · {label}]"
-        )
-        prompt = f"{prefix}\n{job.prompt}"
-        update, context = self._build_scheduled_update_context(job.chat_id, tg_bot)
+        active_ids: set[str] = getattr(self, "_active_scheduled_job_ids", set())
+        self._active_scheduled_job_ids = active_ids
+        active_ids.add(job.job_id)
         try:
-            logger.info(
-                "Triggering scheduled job id=%s chat=%s cron=%r manual=%s",
-                job.job_id,
-                job.chat_id,
-                job.cron,
-                manual,
-            )
-            await self.execute_prompt(update, context, prompt)
-            job.last_run_at = time.time()
-            job.last_status = "ok"
-            self.schedule_store.save()
-        except Exception as exc:
-            logger.warning("Scheduled job %s failed: %s", job.job_id, exc)
-            job.last_run_at = time.time()
-            job.last_status = "error"
-            self.schedule_store.save()
-            with suppress(TelegramError):
-                await tg_bot.send_message(
-                    chat_id=job.chat_id,
-                    text=f"⚠️ 定时任务 ({job.job_id}) 执行异常: {exc}",
+            if self._shutting_down:
+                return
+            app = getattr(self, "_bot_app", None)
+            tg_bot = app.bot if app is not None else None
+            if tg_bot is None:
+                logger.warning("Skipping scheduled job %s: bot is not ready.", job.job_id)
+                return
+
+            chat_busy = job.chat_id in getattr(self, "running_chats", set())
+            pending_q = self.pending_queues.get(job.chat_id)
+            max_q = int(getattr(self, "_max_queued_prompts", 3))
+            if chat_busy and pending_q is not None and len(pending_q) >= max_q:
+                logger.warning(
+                    "Skipping scheduled job id=%s chat=%s: pending queue is full (%d/%d).",
+                    job.job_id,
+                    job.chat_id,
+                    len(pending_q),
+                    max_q,
                 )
+                job.last_run_at = time.time()
+                job.last_status = "skipped_busy"
+                self.schedule_store.save()
+                return
+
+            label = describe_cron_human(job.cron)
+            prefix = (
+                f"[定时任务手动触发 · {label}]"
+                if manual
+                else f"[定时任务自动触发 · {label}]"
+            )
+            prompt = f"{prefix}\n{job.prompt}"
+            update, context = self._build_scheduled_update_context(job.chat_id, tg_bot)
+            try:
+                logger.info(
+                    "Triggering scheduled job id=%s chat=%s cron=%r manual=%s",
+                    job.job_id,
+                    job.chat_id,
+                    job.cron,
+                    manual,
+                )
+                await self.execute_prompt(update, context, prompt)
+                job.last_run_at = time.time()
+                if chat_busy:
+                    still_queued = any(
+                        not getattr(it, "retired", False)
+                        and getattr(it, "prompt", "") == prompt
+                        for it in (self.pending_queues.get(job.chat_id) or ())
+                    )
+                    job.last_status = "queued" if still_queued else "skipped_busy"
+                else:
+                    job.last_status = "ok"
+                self.schedule_store.save()
+            except Exception as exc:
+                logger.warning("Scheduled job %s failed: %s", job.job_id, exc)
+                job.last_run_at = time.time()
+                job.last_status = "error"
+                self.schedule_store.save()
+                with suppress(TelegramError):
+                    await tg_bot.send_message(
+                        chat_id=job.chat_id,
+                        text=f"⚠️ 定时任务 ({job.job_id}) 执行异常: {exc}",
+                    )
+        finally:
+            active_ids.discard(job.job_id)
 
     def _spawn_scheduled_job(
         self: Any, job: ScheduledJob, *, manual: bool = False
-    ) -> asyncio.Task[None]:
+    ) -> asyncio.Task[None] | None:
+        if self._is_scheduled_job_inflight(job):
+            logger.info(
+                "Skipping overlapping scheduled job id=%s chat=%s (still running/queued).",
+                job.job_id,
+                job.chat_id,
+            )
+            job.last_status = "skipped_running"
+            self.schedule_store.save()
+            return None
+        active_ids: set[str] = getattr(self, "_active_scheduled_job_ids", set())
+        self._active_scheduled_job_ids = active_ids
+        active_ids.add(job.job_id)
         task = asyncio.create_task(self._run_scheduled_job(job, manual=manual))
         tasks: set[asyncio.Task[None]] = getattr(self, "_scheduled_job_tasks", set())
         tasks.add(task)
@@ -479,9 +536,13 @@ class SchedulerMixin:
             if not cron_matches(spec, current):
                 continue
             job.last_run_minute = minute_key
+            if self._is_scheduled_job_inflight(job):
+                job.last_status = "skipped_running"
+                self.schedule_store.save()
+                continue
             self.schedule_store.save()
-            self._spawn_scheduled_job(job, manual=False)
-            triggered += 1
+            if self._spawn_scheduled_job(job, manual=False) is not None:
+                triggered += 1
         return triggered
 
     async def _scheduler_loop(self: Any) -> None:
