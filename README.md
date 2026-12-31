@@ -1,8 +1,8 @@
 # Antigravity (`agy`) Telegram Controller
 
-> **v1.4.2** · 将官方 **Google Antigravity CLI (`agy`)** 的完整终端工作流搬进个人 Telegram 私聊窗口。
+> **v1.4.3** · 将官方 **Google Antigravity CLI (`agy`)** 的完整终端工作流搬进个人 Telegram 私聊窗口。
 
-[![Version](https://img.shields.io/badge/version-v1.4.2-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v1.4.3-blue.svg)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B-brightgreen.svg)](requirements.txt)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
@@ -98,8 +98,8 @@ sudo bash install-service.sh
 - **全工具 `*` fail-closed 钩子（含凭据读保护）**：`approval_hook.py` 覆盖全部工具；除写入/执行拦截外，`read_file` / `view_file` / `grep_search` 等只读工具访问 `.env`、`~/.ssh`、`~/.gemini`（凭据/配置）、`~/.config/gh`、`~/.aws` 等密钥路径时同样强制单次审批，阻断提示注入组合 `search_web` 外泄密钥；在 SSH 终端直接运行 `agy` 时自动退回原生 `"ask"`。
 - **受控文件双层保护（防软链逃逸）**：
   - **安全核心 / 凭据（`critical`）**：`.env`、`hooks.json`、`approval_hook.py`、`approval_bridge.py`、`audit_log.py`、`services/security_policy.py`、`telemetry/command_guard.py`、`*.service`、`state.json`、`schedules.json`、`approval_audit.jsonl*`、启动器、`~/.gemini/`、`~/.ssh/`、`~/.bashrc`、`~/.aws/`、`~/.kube/`、`~/.config/gh/`、`/etc/cron*` 等，**始终强制逐次单次确认**（双路径词法 + `resolve()` 校验，堵死软链降级绕过）。
-  - **Bot 业务代码（`bot_code`）**：`bot.py`、`handlers/`、`ui/`、`services/`、`telemetry/` 等，无论通过文件工具还是 `run_command` 涉及业务代码均首次弹窗确认，支持点一次「**✅ 本会话允许改业务代码**」免去后续重复弹窗（`/new`、`/cd`、`/resume` 或 `/mode` 可随时收回）。
-- **理性安全边界说明**：`auto + --sandbox` 依赖 OS 级沙箱断网与路径护栏防止误操作，但正则本身无法防住针对 Shell 的恶意字符串混淆或脚本拼接（如 `cat .e''nv`、`python3 -c`）；**若频繁处理高风险外部不可信网页/附件并要求对抗级防护，请切换至 `accept-edits` 模式**（所有 `run_command` 一律走 Telegram 人工审批）。
+  - **Bot 业务代码（`bot_code`）**：`bot.py`、`handlers/`、`ui/`、`services/`、`telemetry/` 等，通过 `write_file` / `edit_file` 首次修改时弹窗确认，支持点一次「**✅ 本会话允许改业务代码**」免去后续重复弹窗（`/new`、`/cd`、`/resume` 或 `/mode` 可随时收回）；该会话放行**仅适用于文件编辑工具**。`run_command` 只要在 Bot 安装目录内运行或引用其中的业务代码路径，一律逐次单次确认（纯只读精确命令除外），不会被会话放行覆盖。
+- **理性安全边界说明**：`auto + --sandbox` 依赖 OS 级沙箱断网与路径护栏防止误操作，但正则本身无法防住针对 Shell 的恶意字符串混淆或脚本拼接（如 `cat .e''nv`、`python3 -c`、`b''ot.py`）；**请勿把 `AGY_WORKDIR` / `ALLOWED_WORKDIRS` 设为 Bot 安装目录或其上级目录后再开启 `auto`**；**若频繁处理高风险外部不可信网页/附件并要求对抗级防护，请切换至 `accept-edits` 模式**（所有 `run_command` 一律走 Telegram 人工审批）。
 - **无沙箱不裸奔**：默认锁定 `ALLOW_SANDBOX_OFF=false`；即便在 `auto` 模式下，如果沙箱被关闭，也会自动退回逐条审批 `run_command`。
 - **热重启防降级冻结**：在 Telegram 内执行 `/restart` 时，10 项安全基线配置（`PATH`、`ALLOWED_USER_IDS`、`AGY_BIN`、`ALLOWED_WORKDIRS`、`ALLOW_UNSAFE_MODE`、`ALLOW_SANDBOX_OFF`、`REQUIRE_APPROVAL_HOOK`、`AGY_REQUIRE_FILE_APPROVAL`、`AGY_DENY_UNKNOWN_TOOLS`、`AGY_STRICT_ENV`）全部受声明式单向冻结保护，无法通过热重启提权或降级。
 - **强烈建议开启 Telegram 两步验证（2FA）**：为你的 Telegram 账号开启两步验证密码与客户端锁屏密码。

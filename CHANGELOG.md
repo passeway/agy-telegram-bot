@@ -2,6 +2,22 @@
 
 All notable changes to `agy-telegram-bot` are documented in this file.
 
+## [v1.4.3] - 2026-12-31
+
+### 内置定时任务
+- **`/cron` 定时推送**：新增 `services/scheduler.py`，支持 `07:30` 简写、`@daily` 等别名与标准 5 段 Cron（Vixie 语义：`5/15` 步长、`*/n` 视为通配、日/周按 AND/OR 规则组合），`0600` 原子持久化至 `schedules.json`；添加时拒绝永不触发的表达式（如 2 月 31 日）。
+- **防重叠与真实状态**：同一任务运行中或已在队列中时跳过本次触发；忙时如实记录 `queued` / `skipped_busy` / `skipped_running`，不再一律记为 `ok`。
+
+### 安全加固
+- **修复「本会话允许改业务代码」放行范围过宽（v1.4.3 开发期引入）**：该会话放行现仅适用于 `write_file` / `edit_file`；`run_command` 不再继承它，避免 `curl … | bash # bot.py` 这类带业务代码文件名的任意命令被自动放行。
+- **业务代码命令识别改为基于路径解析**：`command_touches_bot_code_target()` 将命令中的路径按 `cwd` 解析后复用 `classify_protected_file_target()` 判定，只匹配 Bot 安装目录内的文件；在 Bot 目录内运行的任何命令一律需要审批（覆盖 `cd handlers && sed -i …`），不再误伤其他项目中的 `ui/`、`services/` 目录。
+- **凭据读取保护**：`read_file` / `view_file` / `grep_search` 等只读工具访问 `.env`、`~/.ssh`、`~/.aws`、`~/.config/gh`、`~/.gemini` 等路径时强制单次审批；新增拦截 `/proc/*/environ`、`/proc/*/mem`，以及以 `$HOME`、`/` 等凭据目录上级为根的递归 `grep_search`。
+- **安装脚本默认安装最新发布标签**：`install.sh` 默认解析最新 `v*` 标签（可用 `AGY_TG_REF` 覆盖），依赖锁定为 `python-telegram-bot[socks]==22.8`、`pytest==9.2.0`。
+
+### 工程质量
+- 测试不再依赖 root 或宿主机是否安装 `systemctl` / `journalctl`；清理未使用导入（pyflakes 0 告警）。
+- 自动化单元测试扩充至 **143 项**。
+
 ## [v1.4.2] - 2026-12-30
 
 ### 一键部署、文档重构与卡片体验升级
