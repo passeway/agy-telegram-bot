@@ -454,16 +454,15 @@ class ApprovalBridge:
             display_cmd = command or json.dumps(tool_args, ensure_ascii=False)[:400]
             touches_critical = command_touches_critical_target(command)
             touches_bot_code = (
-                not touches_critical and command_touches_bot_code_target(command)
+                not touches_critical
+                and command_touches_bot_code_target(command, cwd)
             )
+            # Shell commands never inherit the bot-code session allowance granted for
+            # write_file/edit_file: a command string can chain arbitrary actions around a
+            # bot-code filename (e.g. `curl ... | bash # bot.py`). Only strictly read-only,
+            # exact-match commands may be session-allowed.
             if touches_critical:
                 allow_key = None
-            elif touches_bot_code:
-                allow_key = (
-                    None
-                    if (bypass_sandbox or self.require_file_approval)
-                    else BOT_CODE_SESSION_ALLOW_KEY
-                )
             else:
                 allow_key = approval_command_key(
                     command,
@@ -473,12 +472,8 @@ class ApprovalBridge:
             card_title = "▎<b>请求授权执行命令</b>"
             if touches_critical:
                 flag_reason = "命令涉及受控敏感/安全核心路径，仅限单次授权"
-            elif touches_bot_code:
-                flag_reason = (
-                    "命令涉及 Bot 业务代码且请求出沙箱/全文件审批，仅限单次授权"
-                    if (bypass_sandbox or self.require_file_approval)
-                    else "命令涉及 Bot 业务代码文件（可按本会话批量放行）"
-                )
+            elif touches_bot_code and not allow_key:
+                flag_reason = "命令涉及 Bot 业务代码目录，仅限单次授权（本会话放行仅适用于文件编辑工具）"
             else:
                 flag_reason = explain_command_approval_reason(
                     command,
