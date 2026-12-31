@@ -720,6 +720,7 @@ class ConfigCommandsMixin:
                     parse_mode=ParseMode.HTML,
                 )
                 return
+            await self._cancel_scheduled_queued(chat_id, target_id)
             text, markup = self._build_cron_card(
                 chat_id, notice=f"🗑️ 已删除定时任务 {target_id}"
             )
@@ -745,6 +746,8 @@ class ConfigCommandsMixin:
                     parse_mode=ParseMode.HTML,
                 )
                 return
+            if not job.enabled:
+                await self._cancel_scheduled_queued(chat_id, target_id)
             state_txt = "已启用" if job.enabled else "已暂停"
             text, markup = self._build_cron_card(
                 chat_id, notice=f"{state_txt}定时任务 {job.job_id}"
@@ -809,6 +812,8 @@ class ConfigCommandsMixin:
             return
         if action == "toggle":
             job = self.schedule_store.toggle(chat_id, target_id)
+            if job is not None and not job.enabled:
+                await self._cancel_scheduled_queued(chat_id, target_id)
             if job is None:
                 await query.answer("任务不存在或已删除", show_alert=True)
             else:
@@ -818,6 +823,8 @@ class ConfigCommandsMixin:
             return
         if action == "del":
             removed = self.schedule_store.remove(chat_id, target_id)
+            if removed:
+                await self._cancel_scheduled_queued(chat_id, target_id)
             await query.answer("已删除" if removed else "任务不存在", show_alert=not removed)
             text, markup = self._build_cron_card(chat_id)
             await self._edit_html_card(query, text, reply_markup=markup)

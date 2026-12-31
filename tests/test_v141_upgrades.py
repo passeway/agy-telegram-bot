@@ -712,6 +712,7 @@ class TestV141Upgrades(unittest.TestCase):
             (work / "requirements.txt").write_text("# empty\n", encoding="utf-8")
             shutil.copy2(REPO_ROOT / ".env.example", work / ".env.example")
             shutil.copy2(install_sh, work / "install.sh")
+            (Path(tmp) / "workspace").mkdir()
 
             # Fake .venv with real python3 and offline no-op pip
             venv_bin = work / ".venv" / "bin"
@@ -729,6 +730,7 @@ class TestV141Upgrades(unittest.TestCase):
                 "TELEGRAM_BOT_TOKEN": "123456:TESTTOKEN",
                 "ALLOWED_USER_IDS": "42",
                 "AGY_MODE": "auto",
+                "AGY_WORKDIR": str(Path(tmp) / "workspace"),
             }
             p1 = subprocess.run(
                 ["bash", str(work / "install.sh")],

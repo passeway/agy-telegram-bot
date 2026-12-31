@@ -363,7 +363,8 @@ def is_sensitive_credential_read(
     """Return True if a read-only file/search tool targets sensitive credentials or secrets."""
     raw_path = extract_read_target_path(tool_args)
     if not raw_path:
-        return False
+        # A missing or unrecognized path is not evidence that the read is safe.
+        return True
 
     base_cwd = Path(cwd) if cwd else Path.cwd()
     candidate = Path(raw_path).expanduser()

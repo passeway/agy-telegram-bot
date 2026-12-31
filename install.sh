@@ -158,13 +158,13 @@ set_env_kv() {
   local file="$1"
   local key="$2"
   local value="$3"
-  "${PYTHON_BIN}" - "$file" "$key" "$value" <<'PYEOF'
+  printf '%s' "$value" | "${PYTHON_BIN}" -c '
 import sys
 from pathlib import Path
 
 env_path = Path(sys.argv[1])
 key = sys.argv[2]
-val = sys.argv[3].replace("\r", "").replace("\n", "")
+val = sys.stdin.read().replace("\r", "").replace("\n", "")
 lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.is_file() else []
 out = []
 replaced = False
@@ -180,7 +180,7 @@ for line in lines:
 if not replaced:
     out.append(f"{key}={val}")
 env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
-PYEOF
+' "$file" "$key"
 }
 
 has_required_env() {
@@ -227,11 +227,11 @@ else
         read_tty "3) 默认工作目录 [回车默认 ${HOME}]: " WORKDIR_VAL 0 || true
       fi
       if [[ -z "${MODE_VAL}" ]]; then
-        read_tty "4) 默认权限模式 [1=auto(推荐，沙箱内自动放行) / 2=accept-edits(每条命令审批)，默认 1]: " MODE_CHOICE 0 || true
+        read_tty "4) 默认权限模式 [1=accept-edits(推荐，每条命令审批) / 2=auto(沙箱内自动放行)，默认 1]: " MODE_CHOICE 0 || true
         case "${MODE_CHOICE:-1}" in
-          2|accept-edits) MODE_VAL="accept-edits" ;;
+          2|auto)         MODE_VAL="auto" ;;
           plan)           MODE_VAL="plan" ;;
-          *)              MODE_VAL="auto" ;;
+          *)              MODE_VAL="accept-edits" ;;
         esac
       fi
       if [[ -z "${PROXY_VAL}" ]]; then
@@ -246,13 +246,30 @@ else
     exit 1
   fi
 
+  if [[ "${MODE_VAL,,}" == "auto" ]]; then
+    # The auto shell guard is lexical, not a security boundary. Never start it
+    # with a workdir that includes the bot installation by default.
+    if ! python3 -c '
+import sys
+from pathlib import Path
+workdir = Path(sys.argv[1]).expanduser().resolve()
+app = Path(sys.argv[2]).expanduser().resolve()
+if not workdir.is_dir() or workdir == app or workdir in app.parents:
+    sys.exit(1)
+' "${WORKDIR_VAL:-${HOME}}" "${TARGET_DIR}"; then
+      err "auto 模式需要一个已存在、且不包含 Bot 安装目录的 AGY_WORKDIR。"
+      err "请选择独立工作目录，或使用 AGY_MODE=accept-edits。"
+      exit 1
+    fi
+  fi
+
   set_env_kv "${ENV_FILE}" "TELEGRAM_BOT_TOKEN" "${BOT_TOKEN}"
   set_env_kv "${ENV_FILE}" "ALLOWED_USER_IDS" "${OWNER_IDS}"
   [[ -n "${WORKDIR_VAL}" ]] && set_env_kv "${ENV_FILE}" "AGY_WORKDIR" "${WORKDIR_VAL}"
   [[ -n "${MODE_VAL}" ]] && set_env_kv "${ENV_FILE}" "AGY_MODE" "${MODE_VAL}"
   [[ -n "${PROXY_VAL}" ]] && set_env_kv "${ENV_FILE}" "TELEGRAM_PROXY" "${PROXY_VAL}"
   chmod 600 "${ENV_FILE}"
-  ok "已生成并加密保护配置文件: ${ENV_FILE} (0600)"
+  ok "已生成并限制配置文件权限: ${ENV_FILE} (0600；未加密)"
 fi
 
 # ---------------- 6. Register systemd Service, Hooks & CLI ----------------
