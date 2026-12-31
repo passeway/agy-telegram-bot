@@ -45,6 +45,7 @@ class _QueuedTurn:
     retire_fallback: str | None = None
     notice_done: asyncio.Event | None = None
     accepted: bool = True
+    scheduled_job_id: str = ""
 
 
 @dataclass
@@ -360,8 +361,34 @@ class MessagingMixin:
             item.retire_fallback = reason
             if item.notice_done is not None:
                 item.notice_done.set()
+            if getattr(item, "scheduled_job_id", ""):
+                item.update._schedule_finished = True
+                self._scheduled_transition(item.scheduled_job_id, "cancelled")
             await self._retire_queue_notice(item.notice_msg, fallback_text=reason)
         return len(items)
+
+    async def _cancel_scheduled_queued(self: Any, chat_id: int, job_id: str) -> int:
+        """Remove not-yet-started turns for a paused or deleted schedule."""
+        q = self.pending_queues.get(chat_id)
+        if not q:
+            return 0
+        removed = []
+        for item in list(q):
+            if getattr(item, "scheduled_job_id", "") != job_id:
+                continue
+            q.remove(item)
+            item.accepted = False
+            item.retired = True
+            item.retire_fallback = "🛑 定时任务已暂停或删除，已取消排队"
+            item.update._schedule_finished = True
+            if item.notice_done is not None:
+                item.notice_done.set()
+            removed.append(item)
+        if removed:
+            self._scheduled_transition(job_id, "cancelled")
+        for item in removed:
+            await self._retire_queue_notice(item.notice_msg, fallback_text=item.retire_fallback)
+        return len(removed)
 
     async def _enqueue_busy_prompt(
         self: Any,
@@ -371,7 +398,11 @@ class MessagingMixin:
         prompt: str,
     ) -> None:
         q = self.pending_queues[chat_id]
+        scheduled_id = getattr(update, "scheduled_job_id", "")
         if len(q) >= MAX_QUEUED_PROMPTS:
+            if scheduled_id:
+                update._schedule_finished = True
+                self._scheduled_transition(scheduled_id, "skipped_busy")
             await update.effective_message.reply_text(
                 f"⏳ 待办队列已满（最多排队 {MAX_QUEUED_PROMPTS} 条），请等待当前任务完成或发送 /stop 中断。"
             )
@@ -387,6 +418,7 @@ class MessagingMixin:
             preview=short_preview,
             notice_done=asyncio.Event(),
             accepted=False,
+            scheduled_job_id=scheduled_id,
         )
         q.append(item)
         pos = len(q)
@@ -400,6 +432,8 @@ class MessagingMixin:
             ]
         )
         try:
+            if scheduled_id:
+                self._scheduled_transition(scheduled_id, "queued")
             item.notice_msg = await self._reply_html_card(
                 update,
                 f"📥 <b>已加入待办队列</b>（第 <b>{pos}</b> 条）\n\n"
@@ -414,6 +448,9 @@ class MessagingMixin:
             item.retired = True
             with suppress(ValueError):
                 q.remove(item)
+            if scheduled_id and not item.retire_fallback:
+                update._schedule_finished = True
+                self._scheduled_transition(scheduled_id, "error")
             logger.warning(
                 "Queue notice delivery failed for chat=%s (%s); rolled back unconfirmed queued prompt.",
                 chat_id,
@@ -425,6 +462,9 @@ class MessagingMixin:
             item.retired = True
             with suppress(ValueError):
                 q.remove(item)
+            if scheduled_id and not item.retire_fallback:
+                update._schedule_finished = True
+                self._scheduled_transition(scheduled_id, "cancelled")
             raise
         finally:
             if item.notice_done is not None:
@@ -462,6 +502,9 @@ class MessagingMixin:
                     item.retired = True
                     if item.notice_done is not None:
                         item.notice_done.set()
+                    if getattr(item, "scheduled_job_id", ""):
+                        item.update._schedule_finished = True
+                        self._scheduled_transition(item.scheduled_job_id, "cancelled")
                     removed = True
                     break
         if removed:
