@@ -196,3 +196,119 @@ def test_moved_tag_fetch_and_non_github_stable_selection(tmp_path):
     resolver = script.split('resolve_install_ref() {', 1)[1].split('\ninfo() ', 1)[0]
     selected = subprocess.run(['bash', '-c', 'set -o pipefail\nresolve_install_ref() {' + resolver + '\nresolve_install_ref'], env=dict(os.environ, REF='', REPO_URL=remote_url), capture_output=True, text=True, timeout=10)
     assert selected.returncode == 0 and selected.stdout == 'v1.4.3', selected.stderr
+
+
+def test_grep_search_gates_bot_app_env_and_proc_subpaths(tmp_path):
+    from approval_hook import is_sensitive_credential_read
+
+    fake_home = tmp_path / 'home'
+    fake_home.mkdir()
+    app_dir = fake_home / 'botapp'
+    (app_dir / 'handlers').mkdir(parents=True)
+    other_dir = fake_home / 'other_project'
+    other_dir.mkdir()
+
+    # Recursive grep over Bot app dir (holds .env) or /proc (and any /proc/<pid>) MUST be gated
+    for risky_target in (str(app_dir), '/proc', '/proc/self', '/proc/1', '/'):
+        assert is_sensitive_credential_read(
+            {'SearchPath': risky_target},
+            cwd=str(fake_home),
+            app_dir=app_dir,
+            home_dir=fake_home,
+            tool_name='grep_search',
+        ), risky_target
+
+    # Non-recursive list_dir on app_dir or grep_search inside handlers/ or unrelated project stays allowed
+    assert not is_sensitive_credential_read(
+        {'DirectoryPath': str(app_dir)},
+        cwd=str(fake_home),
+        app_dir=app_dir,
+        home_dir=fake_home,
+        tool_name='list_dir',
+    )
+    assert not is_sensitive_credential_read(
+        {'SearchPath': str(app_dir / 'handlers')},
+        cwd=str(fake_home),
+        app_dir=app_dir,
+        home_dir=fake_home,
+        tool_name='grep_search',
+    )
+    assert not is_sensitive_credential_read(
+        {'SearchPath': str(other_dir)},
+        cwd=str(fake_home),
+        app_dir=app_dir,
+        home_dir=fake_home,
+        tool_name='grep_search',
+    )
+
+
+def test_corrupt_schedules_surfaces_error_in_cron_card_and_handlers(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    import bot as bot_mod
+    from bot import AgyTelegramBot
+
+    sched_path = tmp_path / 'schedules.json'
+    sched_path.write_text('{corrupt-json', encoding='utf-8')
+    monkeypatch.setattr(bot_mod, 'SCHEDULES_FILE', sched_path)
+    monkeypatch.setenv('TELEGRAM_BOT_TOKEN', '123456:TEST')
+    monkeypatch.setenv('ALLOWED_USER_IDS', '42')
+    monkeypatch.setenv('AGY_WORKDIR', str(tmp_path))
+
+    with patch.object(bot_mod, 'load_dotenv'):
+        bot = AgyTelegramBot()
+
+    card_text, _ = bot._build_cron_card(42)
+    assert '定时任务文件解析失败' in card_text
+    assert '暂无定时任务' not in card_text
+
+    async def _run():
+        reply_mock = AsyncMock()
+        upd = SimpleNamespace(
+            effective_user=SimpleNamespace(id=42, username='owner'),
+            effective_chat=SimpleNamespace(id=42, type='private'),
+            effective_message=SimpleNamespace(reply_text=reply_mock),
+        )
+        await bot.cmd_cron(upd, SimpleNamespace(args=['add', '07:30', '测试']))
+        reply_mock.assert_awaited_once()
+        assert 'Cannot overwrite unreadable schedule file' in reply_mock.await_args.args[0]
+
+        # Even if a job were injected in memory, toggle/del callbacks catch RuntimeError cleanly
+        from services.scheduler import ScheduledJob
+        bot.schedule_store.jobs['deadbeef'] = ScheduledJob(
+            job_id='deadbeef', chat_id=42, cron='30 7 * * *', prompt='x'
+        )
+        q_toggle = SimpleNamespace(
+            data='cron:toggle:deadbeef',
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        await bot.on_cron_callback(
+            SimpleNamespace(
+                callback_query=q_toggle,
+                effective_user=SimpleNamespace(id=42, username='owner'),
+                effective_chat=SimpleNamespace(id=42, type='private'),
+            ),
+            SimpleNamespace(),
+        )
+        assert '写入受阻' in q_toggle.answer.await_args.args[0]
+        assert sched_path.read_text(encoding='utf-8') == '{corrupt-json'
+
+    asyncio.run(_run())
+
+
+def test_corrupt_state_file_never_overwritten_on_get_or_save(tmp_path):
+    from agy_telemetry import ChatConfig
+    from session_runtime import BotStateStore
+
+    state_path = tmp_path / 'state.json'
+    state_path.write_text('{corrupt-state', encoding='utf-8')
+    defaults = ChatConfig(conversation_id=None, workdir=str(tmp_path))
+    store = BotStateStore(state_path, defaults)
+    assert store._load_error is not None
+    cfg = store.get(42)
+    assert cfg.workdir == str(tmp_path)
+    cfg.model = 'gemini-4-neon-high'
+    store.save()
+    assert state_path.read_text(encoding='utf-8') == '{corrupt-state'

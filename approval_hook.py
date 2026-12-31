@@ -357,6 +357,7 @@ def is_sensitive_credential_read(
     tool_args: dict[str, Any],
     cwd: str,
     *,
+    app_dir: Path | None = None,
     home_dir: Path | None = None,
     tool_name: str = "",
 ) -> bool:
@@ -392,22 +393,31 @@ def is_sensitive_credential_read(
     for sys_path_str in _CREDENTIAL_READ_SYSTEM_PATHS:
         cred_dirs.extend(_path_variants(Path(sys_path_str)))
 
+    raw_app_dir = app_dir if app_dir is not None else BOT_APP_DIR
     recursive_search = (tool_name or "").strip() in RECURSIVE_CONTENT_SEARCH_TOOLS
-    protected_roots: list[Path] = [*cred_dirs, *gemini_variants]
+    protected_roots: list[Path] = [
+        *cred_dirs,
+        *gemini_variants,
+        *_path_variants(raw_app_dir / ".env"),
+    ]
     for fname_cred in _CREDENTIAL_READ_HOME_FILES:
         protected_roots.extend(_path_variants(home / fname_cred))
 
+    proc_root = Path("/proc")
     for target in target_paths:
         fname = target.name
         if fname == ".env" or (fname.startswith(".env.") and fname != ".env.example"):
             return True
         # /proc/<pid>/environ and /proc/<pid>/mem expose process secrets (e.g. the Bot token).
-        if _is_same_or_under(target, Path("/proc")) and fname in _PROC_SECRET_NAMES:
+        if _is_same_or_under(target, proc_root) and (
+            fname in _PROC_SECRET_NAMES or recursive_search
+        ):
             return True
-        # Recursive content search rooted at an ancestor of credential dirs (e.g. grep over $HOME or /)
-        # would read those secrets too.
-        if recursive_search and any(
-            _is_same_or_under(root, target) for root in protected_roots
+        # Recursive content search rooted at an ancestor of credential dirs (e.g. grep over $HOME, /,
+        # /proc, or the Bot app directory containing .env) would read those secrets too.
+        if recursive_search and (
+            _is_same_or_under(proc_root, target)
+            or any(_is_same_or_under(root, target) for root in protected_roots)
         ):
             return True
         if any(_is_same_or_under(target, cdir) for cdir in cred_dirs):

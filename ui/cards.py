@@ -608,16 +608,22 @@ class CardsMixin:
         now = datetime.now()
         tz_name = now.astimezone().tzname() or "本地时区"
         lines = ["▎<b>定时推送任务</b>"]
+        load_err = getattr(self.schedule_store, "_load_error", None)
+        if load_err:
+            lines.append(
+                f"\n<blockquote>⚠️ <b>定时任务文件解析失败</b>：<code>{_h(load_err)}</code>\n"
+                "<i>为防止清空原配置，写入操作已暂停；请检查或修复 schedules.json 后重启。</i></blockquote>"
+            )
         if notice:
             lines.append(f"\n<blockquote>{_h(notice)}</blockquote>")
-        if not jobs:
+        if not jobs and not load_err:
             lines.append(
                 f"\n<blockquote>暂无定时任务（服务器时区 <code>{_h(tz_name)}</code>）</blockquote>\n"
                 "<i>用法示例：</i>\n"
                 "· <code>/cron add 07:30 查看今天常熟的天气</code>\n"
                 "· <code>/cron add 30 7 * * 1-5 汇总服务器状态</code>"
             )
-        else:
+        elif jobs:
             lines.append(
                 f"\n<blockquote>共 <b>{len(jobs)}</b> 项任务 · 服务器时区 <code>{_h(tz_name)}</code></blockquote>"
             )

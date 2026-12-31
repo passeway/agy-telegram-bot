@@ -5,6 +5,13 @@ All notable changes to `agy-telegram-bot` are documented in this file.
 ## [Unreleased]
 
 ### 安全与可靠性
+- `approval_hook.py`：递归 `grep_search` 补全对 Bot `.env` 所在目录及 `/proc`（含 `/proc/self` 等子路径）的凭据读取拦截。
+- `/cron` 损坏保护闭环：`schedules.json` 不可解析时，`/cron` 面板显式告警而非误报「暂无定时任务」，命令与回调捕获 `RuntimeError` 给出清晰提示。
+- `BotStateStore` 同步防覆盖保护：`state.json` 损坏不可解析时拒绝覆盖原文件，保留现场以便恢复。
+
+## [v1.4.4] - 2026-12-31
+
+### 安全与可靠性
 - 更新器按 GitHub 最新正式 Release 选版本，查询失败不回退到 `main`；支持安全刷新同名已移动的目标标签。
 - 调度存储逐条保留异常记录并在文件不可解析时拒绝覆盖；状态与调度文件使用创建即为 `0600` 的临时文件。
 - 定时任务的缓冲回复成功补发后更新对应运行状态，避免旧补发覆盖较新运行。补发队列仍仅保存在内存中。

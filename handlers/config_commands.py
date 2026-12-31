@@ -694,7 +694,7 @@ class ConfigCommandsMixin:
             try:
                 spec, prompt = parse_cron_add_args(rest)
                 job = self.schedule_store.add(chat_id, spec.expr, prompt)
-            except ValueError as exc:
+            except (ValueError, RuntimeError) as exc:
                 await update.effective_message.reply_text(
                     f"❌ {_h(str(exc))}", parse_mode=ParseMode.HTML
                 )
@@ -714,7 +714,14 @@ class ConfigCommandsMixin:
                 await update.effective_message.reply_text("用法: /cron del <任务ID>")
                 return
             target_id = rest[0].strip()
-            if not self.schedule_store.remove(chat_id, target_id):
+            try:
+                removed = self.schedule_store.remove(chat_id, target_id)
+            except RuntimeError as exc:
+                await update.effective_message.reply_text(
+                    f"❌ {_h(str(exc))}", parse_mode=ParseMode.HTML
+                )
+                return
+            if not removed:
                 await update.effective_message.reply_text(
                     f"❌ 未找到定时任务: <code>{_h(target_id)}</code>",
                     parse_mode=ParseMode.HTML,
@@ -739,7 +746,13 @@ class ConfigCommandsMixin:
                 if action in ("on", "enable")
                 else (False if action in ("off", "disable") else None)
             )
-            job = self.schedule_store.toggle(chat_id, target_id, enabled=desired)
+            try:
+                job = self.schedule_store.toggle(chat_id, target_id, enabled=desired)
+            except RuntimeError as exc:
+                await update.effective_message.reply_text(
+                    f"❌ {_h(str(exc))}", parse_mode=ParseMode.HTML
+                )
+                return
             if job is None:
                 await update.effective_message.reply_text(
                     f"❌ 未找到定时任务: <code>{_h(target_id)}</code>",
@@ -811,7 +824,13 @@ class ConfigCommandsMixin:
             await self._edit_html_card(query, text, reply_markup=markup)
             return
         if action == "toggle":
-            job = self.schedule_store.toggle(chat_id, target_id)
+            try:
+                job = self.schedule_store.toggle(chat_id, target_id)
+            except RuntimeError as exc:
+                await query.answer(f"写入受阻: {exc}"[:190], show_alert=True)
+                text, markup = self._build_cron_card(chat_id)
+                await self._edit_html_card(query, text, reply_markup=markup)
+                return
             if job is not None and not job.enabled:
                 await self._cancel_scheduled_queued(chat_id, target_id)
             if job is None:
@@ -822,7 +841,13 @@ class ConfigCommandsMixin:
             await self._edit_html_card(query, text, reply_markup=markup)
             return
         if action == "del":
-            removed = self.schedule_store.remove(chat_id, target_id)
+            try:
+                removed = self.schedule_store.remove(chat_id, target_id)
+            except RuntimeError as exc:
+                await query.answer(f"写入受阻: {exc}"[:190], show_alert=True)
+                text, markup = self._build_cron_card(chat_id)
+                await self._edit_html_card(query, text, reply_markup=markup)
+                return
             if removed:
                 await self._cancel_scheduled_queued(chat_id, target_id)
             await query.answer("已删除" if removed else "任务不存在", show_alert=not removed)

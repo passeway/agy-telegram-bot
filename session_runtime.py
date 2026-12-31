@@ -172,6 +172,7 @@ class BotStateStore:
         self.path = path
         self.defaults = defaults
         self.chats: dict[int, ChatConfig] = {}
+        self._load_error: str | None = None
         self._load()
 
     def _load(self) -> None:
@@ -180,6 +181,8 @@ class BotStateStore:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
+                self._load_error = "state file root is not a JSON object"
+                logger.warning("Failed to load state file %s: %s", self.path, self._load_error)
                 return
             for chat_id_str, cfg in raw.items():
                 if not isinstance(cfg, dict):
@@ -242,9 +245,17 @@ class BotStateStore:
                     agent=agent,
                 )
         except Exception as exc:
+            self._load_error = str(exc)
             logger.warning("Failed to load state file %s: %s", self.path, exc)
 
     def save(self) -> None:
+        if self._load_error is not None:
+            logger.error(
+                "Refusing to overwrite unreadable state file %s: %s",
+                self.path,
+                self._load_error,
+            )
+            return
         payload = {str(cid): asdict(cfg) for cid, cfg in self.chats.items()}
         lock_path = self.path.with_name(self.path.name + ".lock")
         with open(lock_path, "a+", encoding="utf-8") as lock_f:
