@@ -205,6 +205,9 @@ class TurnRunnerMixin:
         prompt: str,
     ) -> None:
         chat_id = update.effective_chat.id
+        scheduled_id = getattr(update, "scheduled_job_id", "")
+        if scheduled_id:
+            update._schedule_managed = True
         if chat_id in self.running_chats:
             await self._enqueue_busy_prompt(chat_id, update, context, prompt)
             return
@@ -215,14 +218,37 @@ class TurnRunnerMixin:
         try:
             async with lock:
                 if chat_id in self.cancelled_chats or self._shutting_down:
+                    if scheduled_id:
+                        update._schedule_finished = True
+                        self._scheduled_transition(scheduled_id, "cancelled")
                     await self._clear_chat_queue(chat_id)
                     return
                 cur_update, cur_context, cur_prompt = update, context, prompt
                 while True:
                     self.running_chats.add(chat_id)
-                    was_cancelled = await self._run_single_prompt(
-                        chat_id, cur_update, cur_context, cur_prompt
-                    )
+                    current_job_id = getattr(cur_update, "scheduled_job_id", "")
+                    if current_job_id:
+                        self._scheduled_transition(current_job_id, "running")
+                    try:
+                        was_cancelled = await self._run_single_prompt(
+                            chat_id, cur_update, cur_context, cur_prompt
+                        )
+                    except BaseException as exc:
+                        if current_job_id:
+                            cur_update._schedule_finished = True
+                            self._scheduled_transition(
+                                current_job_id,
+                                "error" if isinstance(exc, Exception) else "cancelled",
+                            )
+                        raise
+                    if current_job_id:
+                        outcome = (
+                            "cancelled"
+                            if was_cancelled or chat_id in self.cancelled_chats or self._shutting_down
+                            else getattr(cur_update, "_schedule_outcome", "error")
+                        )
+                        cur_update._schedule_finished = True
+                        self._scheduled_transition(current_job_id, outcome)
                     if (
                         was_cancelled
                         or chat_id in self.cancelled_chats
@@ -259,8 +285,22 @@ class TurnRunnerMixin:
                         break
                     next_item.retired = True
                     next_item.retire_fallback = None
-                    await self._retire_queue_notice(next_item.notice_msg)
+                    if getattr(next_item, "scheduled_job_id", ""):
+                        self._scheduled_transition(next_item.scheduled_job_id, "running")
+                    try:
+                        await self._retire_queue_notice(next_item.notice_msg)
+                    except BaseException as exc:
+                        if getattr(next_item, "scheduled_job_id", ""):
+                            next_item.update._schedule_finished = True
+                            self._scheduled_transition(
+                                next_item.scheduled_job_id,
+                                "error" if isinstance(exc, Exception) else "cancelled",
+                            )
+                        raise
                     if chat_id in self.cancelled_chats or self._shutting_down:
+                        if getattr(next_item, "scheduled_job_id", ""):
+                            next_item.update._schedule_finished = True
+                            self._scheduled_transition(next_item.scheduled_job_id, "cancelled")
                         await self._clear_chat_queue(chat_id)
                         break
                     cur_update = next_item.update
@@ -405,6 +445,9 @@ class TurnRunnerMixin:
         status_msg_box: list[Any] = [None]
         is_compact = prompt.lstrip().startswith("/compact")
         was_cancelled = False
+        scheduled = bool(getattr(update, "scheduled_job_id", ""))
+        if scheduled:
+            update._schedule_outcome = "error"
         read_stats = _get_read_context_stats()
 
         try:
@@ -518,9 +561,11 @@ class TurnRunnerMixin:
                 chat_id, cfg, state, hit_eof, ctx_stats, final_text
             )
 
+            delivery_pending = False
             try:
                 await self.send_final_reply(update, status_msg_box[0], final_text)
             except PartialReplyDeliveryError as exc:
+                delivery_pending = True
                 logger.error(
                     "Partial final reply delivery for chat=%s (%s); buffering remaining chunks only.",
                     chat_id,
@@ -532,12 +577,18 @@ class TurnRunnerMixin:
                     bot=context.bot,
                 )
             except TelegramError as exc:
+                delivery_pending = True
                 logger.error(
                     "Failed to deliver final reply for chat=%s after completed turn: %s; buffering for redelivery.",
                     chat_id,
                     exc,
                 )
                 self._record_undelivered_reply(chat_id, final_text, bot=context.bot)
+            if scheduled:
+                if hit_eof or state.is_error or state.saw_step_error or state.oversized_terminal:
+                    update._schedule_outcome = "error"
+                else:
+                    update._schedule_outcome = "delivery_pending" if delivery_pending else "ok"
             return False
 
         except WorkdirNotAllowedError as exc:
