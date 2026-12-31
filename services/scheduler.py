@@ -6,9 +6,11 @@ import asyncio
 import fcntl
 import json
 import logging
+import math
 import os
 import re
 import secrets
+import tempfile
 import time
 from contextlib import suppress
 from dataclasses import asdict, dataclass
@@ -251,6 +253,8 @@ class ScheduleStore:
         self.path = path
         self.allowed_users = allowed_users
         self.jobs: dict[str, ScheduledJob] = {}
+        self._unparsed_records: list[Any] = []
+        self._load_error: str | None = None
         self._load()
 
     def _load(self) -> None:
@@ -259,67 +263,77 @@ class ScheduleStore:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(raw, list):
-                return
-            for item in raw:
+                raise ValueError("schedule file must contain a JSON array")
+        except (OSError, ValueError) as exc:
+            self._load_error = str(exc)
+            logger.warning("Failed to load schedules file %s: %s", self.path, exc)
+            return
+
+        for item in raw:
+            try:
                 if not isinstance(item, dict):
-                    continue
+                    raise ValueError("record is not an object")
                 job_id = str(item.get("job_id") or "").strip()
-                if not job_id or len(job_id) > 32:
-                    continue
-                try:
-                    chat_id = int(item.get("chat_id", 0))
-                except (TypeError, ValueError):
-                    continue
+                if not job_id or len(job_id) > 32 or job_id in self.jobs:
+                    raise ValueError("invalid or duplicate job ID")
+                chat_id = int(item.get("chat_id", 0))
                 if self.allowed_users is not None and chat_id not in self.allowed_users:
+                    # Do not execute unauthorized jobs, but preserve them on save.
+                    self._unparsed_records.append(item)
                     continue
-                cron_raw = str(item.get("cron") or "").strip()
-                try:
-                    spec = parse_cron_expr(cron_raw)
-                except ValueError:
-                    continue
+                spec = parse_cron_expr(str(item.get("cron") or "").strip())
                 prompt = str(item.get("prompt") or "").strip()
                 if not prompt:
-                    continue
+                    raise ValueError("empty prompt")
+                created_at = float(item.get("created_at") or 0.0)
                 last_run_raw = item.get("last_run_at")
-                last_run_at = (
-                    float(last_run_raw)
-                    if isinstance(last_run_raw, (int, float))
-                    else None
-                )
+                last_run_at = float(last_run_raw) if isinstance(last_run_raw, (int, float)) else None
+                if not math.isfinite(created_at) or (last_run_at is not None and not math.isfinite(last_run_at)):
+                    raise ValueError("invalid timestamp")
                 self.jobs[job_id] = ScheduledJob(
-                    job_id=job_id,
-                    chat_id=chat_id,
-                    cron=spec.expr,
+                    job_id=job_id, chat_id=chat_id, cron=spec.expr,
                     prompt=prompt[:MAX_SCHEDULE_PROMPT_CHARS],
-                    enabled=bool(item.get("enabled", True)),
-                    created_at=float(item.get("created_at") or 0.0),
+                    enabled=bool(item.get("enabled", True)), created_at=created_at,
                     last_run_at=last_run_at,
                     last_run_minute=str(item.get("last_run_minute") or ""),
                     last_status=str(item.get("last_status") or ""),
                 )
-        except Exception as exc:
-            logger.warning("Failed to load schedules file %s: %s", self.path, exc)
+            except (TypeError, ValueError, OverflowError) as exc:
+                # Preserve malformed rows verbatim for recovery rather than silently
+                # deleting them during the next successful save.
+                self._unparsed_records.append(item)
+                logger.warning("Skipping invalid schedule record in %s: %s", self.path, exc)
+
+    def _ensure_can_save(self) -> None:
+        if self._load_error is not None:
+            raise RuntimeError(f"Cannot overwrite unreadable schedule file {self.path}: {self._load_error}")
 
     def save(self) -> None:
+        self._ensure_can_save()
         payload = [
             asdict(job)
             for job in sorted(self.jobs.values(), key=lambda j: (j.created_at, j.job_id))
-        ]
+        ] + self._unparsed_records
         lock_path = self.path.with_name(self.path.name + ".lock")
-        tmp_path = self.path.with_suffix(".tmp")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(lock_path, "a+", encoding="utf-8") as lock_f:
             with suppress(OSError):
                 os.chmod(lock_path, 0o600)
             fcntl.flock(lock_f, fcntl.LOCK_EX)
             try:
-                with open(tmp_path, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, ensure_ascii=False, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                with suppress(OSError):
-                    os.chmod(tmp_path, 0o600)
-                tmp_path.replace(self.path)
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(payload, f, ensure_ascii=False, indent=2)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    tmp_path.replace(self.path)
+                finally:
+                    with suppress(FileNotFoundError):
+                        tmp_path.unlink()
             finally:
                 fcntl.flock(lock_f, fcntl.LOCK_UN)
 
@@ -330,6 +344,7 @@ class ScheduleStore:
         )
 
     def add(self, chat_id: int, cron_expr: str, prompt: str) -> ScheduledJob:
+        self._ensure_can_save()
         if len(self.list_for_chat(chat_id)) >= MAX_JOBS_PER_CHAT:
             raise ValueError(f"定时任务数量已达上限（最多 {MAX_JOBS_PER_CHAT} 条）")
         spec = parse_cron_expr(cron_expr)
@@ -363,6 +378,7 @@ class ScheduleStore:
         job = self.get_for_chat(chat_id, job_id)
         if job is None:
             return False
+        self._ensure_can_save()
         self.jobs.pop(job_id, None)
         self.save()
         return True
@@ -371,6 +387,7 @@ class ScheduleStore:
         job = self.get_for_chat(chat_id, job_id)
         if job is None:
             return None
+        self._ensure_can_save()
         job.enabled = (not job.enabled) if enabled is None else bool(enabled)
         self.save()
         return job
@@ -423,6 +440,7 @@ class SchedulerMixin:
     def _scheduled_transition(self: Any, job_id: str, status: str) -> None:
         """Track the whole queued/running lifecycle by job ID, not prompt text."""
         active_ids = getattr(self, "_active_scheduled_job_ids", set())
+        getattr(self, "_pending_schedule_receipts", {}).pop(job_id, None)
         if status in ("ok", "error", "cancelled", "skipped_busy", "delivery_pending"):
             active_ids.discard(job_id)
         job = self.schedule_store.jobs.get(job_id)
@@ -431,6 +449,21 @@ class SchedulerMixin:
             if status in ("running", "ok", "error", "cancelled", "delivery_pending"):
                 job.last_run_at = time.time()
             self.schedule_store.save()
+
+    def _scheduled_delivery_sent(self: Any, job: ScheduledJob, receipt: Any) -> None:
+        """Complete only the same run; never alter a newer run or its active ID."""
+        pending = getattr(self, "_pending_schedule_receipts", {})
+        if pending.get(job.job_id) is not receipt:
+            return
+        pending.pop(job.job_id, None)
+        if (self.schedule_store.jobs.get(job.job_id) is job
+                and job.last_status == "delivery_pending"):
+            job.last_status = "ok"
+            try:
+                self.schedule_store.save()
+            except Exception:
+                job.last_status = "delivery_pending"
+                raise
 
     async def _run_scheduled_job(
         self: Any, job: ScheduledJob, *, manual: bool = False
