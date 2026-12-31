@@ -395,13 +395,16 @@ class SchedulerMixin:
     """Background cron loop and proactive scheduled-prompt execution for AgyTelegramBot."""
 
     def _build_scheduled_update_context(
-        self: Any, chat_id: int, bot: Any
+        self: Any, chat_id: int, bot: Any, job_id: str = ""
     ) -> tuple[Any, Any]:
         msg_adapter = _ScheduledMessageAdapter(bot, chat_id)
         update = SimpleNamespace(
             effective_chat=SimpleNamespace(id=chat_id, type="private"),
             effective_user=SimpleNamespace(id=chat_id, username="scheduler"),
             effective_message=msg_adapter,
+            scheduled_job_id=job_id,
+            _schedule_managed=False,
+            _schedule_finished=False,
         )
         context = SimpleNamespace(bot=bot, args=[])
         return update, context
@@ -411,17 +414,23 @@ class SchedulerMixin:
         active_ids: set[str] = getattr(self, "_active_scheduled_job_ids", set())
         if job.job_id in active_ids:
             return True
-        pending_q = self.pending_queues.get(job.chat_id)
-        if pending_q:
-            suffix = f"\n{job.prompt}"
-            for item in pending_q:
-                if (
-                    not getattr(item, "retired", False)
-                    and str(getattr(item, "prompt", "")).startswith("[定时任务")
-                    and str(getattr(item, "prompt", "")).endswith(suffix)
-                ):
-                    return True
-        return False
+        return any(
+            not getattr(item, "retired", False)
+            and getattr(item, "scheduled_job_id", None) == job.job_id
+            for item in (self.pending_queues.get(job.chat_id) or ())
+        )
+
+    def _scheduled_transition(self: Any, job_id: str, status: str) -> None:
+        """Track the whole queued/running lifecycle by job ID, not prompt text."""
+        active_ids = getattr(self, "_active_scheduled_job_ids", set())
+        if status in ("ok", "error", "cancelled", "skipped_busy", "delivery_pending"):
+            active_ids.discard(job_id)
+        job = self.schedule_store.jobs.get(job_id)
+        if job is not None:
+            job.last_status = status
+            if status in ("running", "ok", "error", "cancelled", "delivery_pending"):
+                job.last_run_at = time.time()
+            self.schedule_store.save()
 
     async def _run_scheduled_job(
         self: Any, job: ScheduledJob, *, manual: bool = False
@@ -429,13 +438,23 @@ class SchedulerMixin:
         active_ids: set[str] = getattr(self, "_active_scheduled_job_ids", set())
         self._active_scheduled_job_ids = active_ids
         active_ids.add(job.job_id)
+        update = None
         try:
             if self._shutting_down:
+                self._scheduled_transition(job.job_id, "cancelled")
+                return
+            # A pause/delete may occur after create_task but before this task runs.
+            if (
+                self.schedule_store.jobs.get(job.job_id) is not job
+                or (not manual and not job.enabled)
+            ):
+                self._scheduled_transition(job.job_id, "cancelled")
                 return
             app = getattr(self, "_bot_app", None)
             tg_bot = app.bot if app is not None else None
             if tg_bot is None:
                 logger.warning("Skipping scheduled job %s: bot is not ready.", job.job_id)
+                self._scheduled_transition(job.job_id, "error")
                 return
 
             chat_busy = job.chat_id in getattr(self, "running_chats", set())
@@ -449,9 +468,7 @@ class SchedulerMixin:
                     len(pending_q),
                     max_q,
                 )
-                job.last_run_at = time.time()
-                job.last_status = "skipped_busy"
-                self.schedule_store.save()
+                self._scheduled_transition(job.job_id, "skipped_busy")
                 return
 
             label = describe_cron_human(job.cron)
@@ -461,7 +478,7 @@ class SchedulerMixin:
                 else f"[定时任务自动触发 · {label}]"
             )
             prompt = f"{prefix}\n{job.prompt}"
-            update, context = self._build_scheduled_update_context(job.chat_id, tg_bot)
+            update, context = self._build_scheduled_update_context(job.chat_id, tg_bot, job.job_id)
             try:
                 logger.info(
                     "Triggering scheduled job id=%s chat=%s cron=%r manual=%s",
@@ -471,29 +488,23 @@ class SchedulerMixin:
                     manual,
                 )
                 await self.execute_prompt(update, context, prompt)
-                job.last_run_at = time.time()
-                if chat_busy:
-                    still_queued = any(
-                        not getattr(it, "retired", False)
-                        and getattr(it, "prompt", "") == prompt
-                        for it in (self.pending_queues.get(job.chat_id) or ())
-                    )
-                    job.last_status = "queued" if still_queued else "skipped_busy"
-                else:
-                    job.last_status = "ok"
-                self.schedule_store.save()
+                # Never infer success when an alternate runner did not report
+                # the scheduled-turn lifecycle.
+                if not update._schedule_managed:
+                    raise RuntimeError("Scheduled turn lifecycle was not reported")
             except Exception as exc:
                 logger.warning("Scheduled job %s failed: %s", job.job_id, exc)
-                job.last_run_at = time.time()
-                job.last_status = "error"
-                self.schedule_store.save()
-                with suppress(TelegramError):
-                    await tg_bot.send_message(
-                        chat_id=job.chat_id,
-                        text=f"⚠️ 定时任务 ({job.job_id}) 执行异常: {exc}",
-                    )
-        finally:
-            active_ids.discard(job.job_id)
+                if not update._schedule_finished:
+                    self._scheduled_transition(job.job_id, "error")
+                    with suppress(TelegramError):
+                        await tg_bot.send_message(
+                            chat_id=job.chat_id,
+                            text=f"⚠️ 定时任务 ({job.job_id}) 执行异常: {exc}",
+                        )
+        except BaseException:
+            if update is None or not update._schedule_finished:
+                self._scheduled_transition(job.job_id, "cancelled")
+            raise
 
     def _spawn_scheduled_job(
         self: Any, job: ScheduledJob, *, manual: bool = False
