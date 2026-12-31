@@ -121,6 +121,8 @@ _CREDENTIAL_READ_SYSTEM_PATHS: tuple[str, ...] = (
     "/etc/sudoers",
     "/etc/sudoers.d",
 )
+RECURSIVE_CONTENT_SEARCH_TOOLS = frozenset({"grep_search"})
+_PROC_SECRET_NAMES = frozenset({"environ", "mem"})
 _GEMINI_SAFE_READ_SUBDIRS: tuple[tuple[str, ...], ...] = (
     ("antigravity-cli", "brain"),
     ("antigravity-cli", "builtin"),
@@ -212,27 +214,55 @@ _CRITICAL_SHELL_TARGET_RE = re.compile(
 )
 
 
-_BOT_CODE_SHELL_TARGET_RE = re.compile(
-    r"""(?:^|[\s/'\"=,:;()&|<>])("""
-    r"""bot\.py|"""
-    r"""session_runtime\.py|"""
-    r"""agy_telemetry\.py|"""
-    r"""stream_parser\.py|"""
-    r"""tg_markdown\.py|"""
-    r"""diagnostics\.py|"""
-    r"""agy_tg\.py|"""
-    r"""(?:handlers|services|telemetry|ui)/[A-Za-z0-9_./-]*"""
-    r""")(?:$|[\s/'\"=,:;()&|<>])""",
-    re.IGNORECASE,
-)
+_BOT_CODE_TOKEN_SPLIT_RE = re.compile(r"""[\s'\"=,:;()&|<>`]+""")
 
 
-def command_touches_bot_code_target(command: str) -> bool:
-    """Return True if a shell command targets Bot application code files."""
+def command_touches_bot_code_target(
+    command: str,
+    cwd: str = "",
+    *,
+    app_dir: Path | None = None,
+    home_dir: Path | None = None,
+) -> bool:
+    """Return True if a shell command runs inside, or references a path under, the Bot app code tree.
+
+    Path-like tokens are resolved against `cwd` and classified with the same rules as
+    write_file/edit_file, so unrelated projects that merely contain `ui/` or `services/`
+    directories are not flagged. Running any command with `cwd` inside the Bot app directory
+    is always treated as touching Bot code (covers `cd handlers && sed -i ... commands.py`).
+    This remains a best-effort lexical guard; obfuscated shell strings can still evade it.
+    """
     text = (command or "").strip()
     if not text:
         return False
-    return bool(_BOT_CODE_SHELL_TARGET_RE.search(text))
+    raw_app_dir = app_dir if app_dir is not None else BOT_APP_DIR
+    app_variants = _path_variants(raw_app_dir)
+    base_cwd = Path(cwd) if cwd else Path.cwd()
+    for cwd_variant in _path_variants(base_cwd):
+        if any(_is_same_or_under(cwd_variant, a) for a in app_variants):
+            return True
+    for token in _BOT_CODE_TOKEN_SPLIT_RE.split(text):
+        token = token.strip()
+        if not token or token.startswith("-") or "\x00" in token:
+            continue
+        candidate = Path(token).expanduser()
+        if not candidate.is_absolute():
+            candidate = base_cwd / candidate
+        lexical = Path(os.path.normpath(str(candidate)))
+        if not any(
+            _is_same_or_under(v, a)
+            for v in _path_variants(lexical)
+            for a in app_variants
+        ):
+            continue
+        if lexical in app_variants:
+            return True
+        tier = classify_protected_file_target(
+            {"Path": str(lexical)}, str(base_cwd), app_dir=raw_app_dir, home_dir=home_dir
+        )
+        if tier != "none":
+            return True
+    return False
 
 
 def command_touches_critical_target(command: str) -> bool:
@@ -328,6 +358,7 @@ def is_sensitive_credential_read(
     cwd: str,
     *,
     home_dir: Path | None = None,
+    tool_name: str = "",
 ) -> bool:
     """Return True if a read-only file/search tool targets sensitive credentials or secrets."""
     raw_path = extract_read_target_path(tool_args)
@@ -360,9 +391,23 @@ def is_sensitive_credential_read(
     for sys_path_str in _CREDENTIAL_READ_SYSTEM_PATHS:
         cred_dirs.extend(_path_variants(Path(sys_path_str)))
 
+    recursive_search = (tool_name or "").strip() in RECURSIVE_CONTENT_SEARCH_TOOLS
+    protected_roots: list[Path] = [*cred_dirs, *gemini_variants]
+    for fname_cred in _CREDENTIAL_READ_HOME_FILES:
+        protected_roots.extend(_path_variants(home / fname_cred))
+
     for target in target_paths:
         fname = target.name
         if fname == ".env" or (fname.startswith(".env.") and fname != ".env.example"):
+            return True
+        # /proc/<pid>/environ and /proc/<pid>/mem expose process secrets (e.g. the Bot token).
+        if _is_same_or_under(target, Path("/proc")) and fname in _PROC_SECRET_NAMES:
+            return True
+        # Recursive content search rooted at an ancestor of credential dirs (e.g. grep over $HOME or /)
+        # would read those secrets too.
+        if recursive_search and any(
+            _is_same_or_under(root, target) for root in protected_roots
+        ):
             return True
         if any(_is_same_or_under(target, cdir) for cdir in cred_dirs):
             return True
@@ -380,7 +425,7 @@ def is_safe_readonly_tool(
     """Return True only for built-in read-only/UI tools that never mutate state or read credentials."""
     name = (tool_name or "").strip()
     if name in READONLY_FILE_TOOLS:
-        return not is_sensitive_credential_read(tool_args, cwd)
+        return not is_sensitive_credential_read(tool_args, cwd, tool_name=name)
     if name in SAFE_READONLY_TOOLS:
         return True
     if name == "manage_task":
@@ -967,7 +1012,7 @@ def main() -> int:
             cmd_line.strip()
             and not bypass_sandbox
             and not command_touches_critical_target(cmd_line)
-            and not command_touches_bot_code_target(cmd_line)
+            and not command_touches_bot_code_target(cmd_line, cwd)
         ):
             emit({"decision": "allow"})
             return 0
