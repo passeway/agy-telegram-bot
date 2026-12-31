@@ -43,13 +43,14 @@ curl -fsSL https://raw.githubusercontent.com/passeway/agy-telegram-bot/main/inst
 
 > **提示**：
 > - 重复运行同一条命令即可**一键无损升级**（已有 `.env` 与 `state.json` 不会被覆盖）。
+> - 首次配置选择 `auto` 时，安装器要求工作目录已存在且不包含 Bot 安装目录。此检查只针对首次配置，不会修改已有配置，也不能阻止以后通过 `/cd` 切换目录；建议同时配置最小范围的 `ALLOWED_WORKDIRS`。
 > - 支持通过环境变量非交互安装或自定义安装路径：
 >   ```bash
 >   curl -fsSL https://raw.githubusercontent.com/passeway/agy-telegram-bot/main/install.sh | \
 >     INSTALL_DIR=/opt/agy-telegram-bot \
 >     TELEGRAM_BOT_TOKEN="123456:your-bot-token" \
 >     ALLOWED_USER_IDS="123456789" \
->     AGY_MODE="auto" \
+>     AGY_MODE="accept-edits" \
 >     bash
 >   ```
 
@@ -87,15 +88,15 @@ sudo bash install-service.sh
 
 | 模式 | 普通工作区改文件 | 沙箱内 `run_command` | 出沙箱 (`BypassSandbox`) / 高危 & MCP 工具 | 安全核心与凭据文件 | 适用场景 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **`auto`（推荐）** | 自动放行 | 沙箱开启时交给官方自动跑 | Telegram 按钮单次确认 | Telegram 按钮单次确认 | 日常高频开发与运维（对齐官方手感） |
-| **`accept-edits`** | 自动放行 | 每条命令走 Telegram 按钮 | Telegram 按钮单次确认 | Telegram 按钮单次确认 | 高敏感环境，逐条审查每条终端命令 |
+| **`auto`** | 自动放行 | 沙箱开启时交给官方自动跑 | Telegram 按钮单次确认 | Telegram 按钮单次确认 | 受信任的开发任务；需单独隔离工作目录 |
+| **`accept-edits`（推荐默认）** | 自动放行 | 每条命令走 Telegram 按钮 | Telegram 按钮单次确认 | Telegram 按钮单次确认 | 高敏感环境，逐条审查每条终端命令 |
 | **`plan`** | 只读规划 | 只读规划 | 只读规划 | 只读规划 | 纯方案讨论、代码审计，零写入风险 |
 | **`unsafe`** | 自动放行 | 自动放行 | 自动放行 | 自动放行 | 默认**服务端锁定**（需 `.env` 显式开启 `ALLOW_UNSAFE_MODE=true`） |
 
 ### 多层安全基线
 
 - **仅限本人私聊**：强制校验 `ALLOWED_USER_IDS` 且限定私聊（`chat.type == "private"` 且 `chat.id == user.id`），自动忽略任何群组与频道消息。
-- **全工具 `*` fail-closed 钩子（含凭据读保护）**：`approval_hook.py` 覆盖全部工具；除写入/执行拦截外，`read_file` / `view_file` / `grep_search` 等只读工具访问 `.env`、`~/.ssh`、`~/.gemini`（凭据/配置）、`~/.config/gh`、`~/.aws` 等密钥路径时同样强制单次审批，阻断提示注入组合 `search_web` 外泄密钥；在 SSH 终端直接运行 `agy` 时自动退回原生 `"ask"`。
+- **全工具 `*` 钩子（含凭据读保护）**：`approval_hook.py` 覆盖全部工具；`read_file` / `view_file` / `grep_search` 等只读工具直接访问已识别的密钥路径或目标路径无法识别时要求审批。此规则不能证明阻断所有凭据外泄，例如递归搜索项目时可能读取项目内的密钥文件；在 SSH 终端直接运行 `agy` 时自动退回原生 `"ask"`。
 - **受控文件双层保护（防软链逃逸）**：
   - **安全核心 / 凭据（`critical`）**：`.env`、`hooks.json`、`approval_hook.py`、`approval_bridge.py`、`audit_log.py`、`services/security_policy.py`、`telemetry/command_guard.py`、`*.service`、`state.json`、`schedules.json`、`approval_audit.jsonl*`、启动器、`~/.gemini/`、`~/.ssh/`、`~/.bashrc`、`~/.aws/`、`~/.kube/`、`~/.config/gh/`、`/etc/cron*` 等，**始终强制逐次单次确认**（双路径词法 + `resolve()` 校验，堵死软链降级绕过）。
   - **Bot 业务代码（`bot_code`）**：`bot.py`、`handlers/`、`ui/`、`services/`、`telemetry/` 等，通过 `write_file` / `edit_file` 首次修改时弹窗确认，支持点一次「**✅ 本会话允许改业务代码**」免去后续重复弹窗（`/new`、`/cd`、`/resume` 或 `/mode` 可随时收回）；该会话放行**仅适用于文件编辑工具**。`run_command` 只要在 Bot 安装目录内运行或引用其中的业务代码路径，一律逐次单次确认（纯只读精确命令除外），不会被会话放行覆盖。
@@ -128,7 +129,7 @@ sudo bash install-service.sh
 | `/status` | 打开综合会话仪表盘（3×2 按钮一键直达上下文、额度、模型、历史、权限开关） |
 | `/context` | 查看 Token 占用、缓存命中率与累计消耗（内置一键压缩按钮） |
 | `/usage` | 并发查询 5 小时 / 每周额度、重置倒计时与 AI Credits 余额 |
-| `/cron [add\|del\|on\|off\|run ...]` | 管理内置定时推送任务（支持 `07:30` 简写与标准 5 段 Cron，内置防重叠与一键试跑） |
+| `/cron [add\|del\|on\|off\|run ...]` | 管理内置定时推送任务（支持 `07:30` 简写与标准 5 段 Cron，内置防重叠与一键试跑；暂停或删除会取消该任务尚未开始的排队项，不中断已开始的任务） |
 | `/restart [force]` | 执行全模块语法预检、冲洗未送达回复并安全热重启机器人 |
 | `/help` | 显示可用命令速查 |
 
@@ -156,7 +157,7 @@ sudo bash install-service.sh
 | **必填** | `ALLOWED_USER_IDS` | — | 允许使用的数字 Telegram User ID（单人自用填 1 个） |
 | **会话与模型** | `AGY_WORKDIR` | `$HOME` | 默认工作目录（目录不存在时拒绝启动） |
 | | `AGY_BIN` | 自动探测 | `agy` 路径（优先 `~/.local/agy-ipv4-bin/agy`） |
-| | `AGY_MODE` | `accept-edits` | 默认模式：`auto` / `accept-edits` / `plan`（一键脚本默认推荐 `auto`） |
+| | `AGY_MODE` | `accept-edits` | 默认模式：`auto` / `accept-edits` / `plan`（一键脚本默认推荐 `accept-edits`） |
 | | `AGY_MODEL` / `AGY_EFFORT` / `AGY_AGENT` | 留空 | 默认模型、推理强度与自定义 Agent |
 | | `AGY_MODELS` | 留空 | 自定义 `/model` 列表（`slug` 或 `slug=显示名`，逗号分隔） |
 | | `AGY_VERBOSE` | `false` | 默认是否开启工具进度与尾注 |
