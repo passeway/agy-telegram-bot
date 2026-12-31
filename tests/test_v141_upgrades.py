@@ -1240,7 +1240,9 @@ class TestV141Upgrades(unittest.TestCase):
 
         # 2. Subprocess hook blocks read_file(.env) and sed -i bot.py in auto+sandbox mode (fail-closed)
         hook_script = REPO_ROOT / "approval_hook.py"
+        fake_runner_home = str(Path.home())
         env = {
+            "HOME": fake_runner_home,
             "PATH": "/usr/bin:/bin",
             "AGY_TG_MODE": "auto",
             "AGY_TG_SANDBOX": "1",
@@ -1250,7 +1252,7 @@ class TestV141Upgrades(unittest.TestCase):
         }
         for tool_name, tool_args in (
             ("read_file", {"Path": ".env"}),
-            ("view_file", {"AbsolutePath": "/root/.ssh/id_rsa"}),
+            ("view_file", {"AbsolutePath": str(Path(fake_runner_home) / ".ssh" / "id_rsa")}),
             ("run_command", {"CommandLine": "sed -i s/a/b/ bot.py"}),
             ("run_command", {"CommandLine": "python3 -c 'x' handlers/commands.py"}),
         ):
