@@ -145,7 +145,7 @@ def test_auto_install_rejects_home_parent_of_bot(tmp_path):
     pip = bindir / "pip"
     pip.write_text("#!/bin/sh\nexit 0\n")
     pip.chmod(0o755)
-    env = dict(os.environ, HOME=str(tmp_path), INSTALL_DIR=str(app), AGY_TG_SKIP_SERVICE="1", TELEGRAM_BOT_TOKEN="123456:TEST", ALLOWED_USER_IDS="42", AGY_MODE="auto", AGY_WORKDIR=str(tmp_path), AGY_TG_REPO_URL=str(tmp_path / "no-repo"))
+    env = dict(os.environ, HOME=str(tmp_path), INSTALL_DIR=str(app), AGY_TG_SKIP_SERVICE="1", TELEGRAM_BOT_TOKEN="123456:TEST", ALLOWED_USER_IDS="42", AGY_MODE="auto", AGY_WORKDIR=str(tmp_path), AGY_TG_REPO_URL=str(tmp_path / "no-repo"), AGY_TG_REF="main")
     result = subprocess.run(["bash", str(ROOT / "install.sh")], env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode != 0
     assert "AGY_WORKDIR" in result.stderr

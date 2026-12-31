@@ -14,14 +14,46 @@ resolve_install_ref() {
     printf '%s' "${REF}"
     return 0
   fi
-  local latest_tag=""
-  latest_tag="$(git ls-remote --tags --refs --sort=-v:refname "${REPO_URL}" 'v*' 2>/dev/null \
-    | head -n 1 | sed 's|.*refs/tags/||' || true)"
-  if [[ -n "${latest_tag}" ]]; then
+  local latest_tag="" rc=0
+  # GitHub's latest endpoint excludes drafts and prereleases, unlike git tags.
+  if latest_tag="$(python3 - "${REPO_URL}" <<'PY_RELEASE'
+import json, re, sys, urllib.request
+repo = sys.argv[1].rstrip('/')
+m = re.fullmatch(r'(?:https://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?', repo)
+if not m:
+    sys.exit(3)
+url = 'https://api.github.com/repos/' + m.group(1) + '/' + m.group(2) + '/releases/latest'
+try:
+    req = urllib.request.Request(url, headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'agy-telegram-bot-installer'})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        release = json.load(resp)
+    tag = release.get('tag_name')
+    if release.get('draft') or release.get('prerelease') or not isinstance(tag, str) or not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
+        raise ValueError('latest release is not a stable vMAJOR.MINOR.PATCH tag')
+    print(tag, end='')
+except Exception as exc:
+    print(f'无法获取最新稳定 Release: {exc}；请设置 AGY_TG_REF 指定版本。', file=sys.stderr)
+    sys.exit(1)
+PY_RELEASE
+  )"; then
     printf '%s' "${latest_tag}"
+    return 0
   else
-    printf '%s' "main"
+    rc=$?
   fi
+  if [[ "$rc" -ne 3 ]]; then
+    return "$rc"
+  fi
+  # Non-GitHub repositories have no universal Releases API. Use a stable
+  # semantic-version tag, explicitly distinguishing this from a Release.
+  latest_tag="$(git ls-remote --tags --refs --sort=-v:refname "${REPO_URL}" 'v*' 2>/dev/null \
+    | sed 's|.*refs/tags/||' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+  if [[ -z "${latest_tag}" ]]; then
+    printf '%s\n' '无法确定稳定版本；请设置 AGY_TG_REF 指定版本。' >&2
+    return 1
+  fi
+  printf '%s\n' '[WARN] 非 GitHub 仓库：使用最高稳定版本标签，无法验证是否为 Release。' >&2
+  printf '%s' "${latest_tag}"
 }
 
 info()  { printf '\033[1;34m[INFO]\033[0m %s\n' "$*"; }
@@ -93,7 +125,7 @@ if [[ -d "${TARGET_DIR}/.git" ]]; then
   if [[ -z "$(git -C "${TARGET_DIR}" status --porcelain 2>/dev/null || true)" ]]; then
     info "同步稳定版本 (${TARGET_REF})..."
     if [[ "${TARGET_REF}" == v* ]]; then
-      if git -C "${TARGET_DIR}" fetch --tags --depth=1 origin "refs/tags/${TARGET_REF}:refs/tags/${TARGET_REF}" \
+      if git -C "${TARGET_DIR}" fetch --no-tags --depth=1 origin "+refs/tags/${TARGET_REF}:refs/tags/${TARGET_REF}" \
         && git -C "${TARGET_DIR}" checkout -q "tags/${TARGET_REF}"; then
         ok "代码已切换至发布版本 ${TARGET_REF}"
       else

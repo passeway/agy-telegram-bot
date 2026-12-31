@@ -43,6 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/passeway/agy-telegram-bot/main/inst
 
 > **提示**：
 > - 重复运行同一条命令即可**一键无损升级**（已有 `.env` 与 `state.json` 不会被覆盖）。
+> - 默认查询 GitHub 最新正式 Release；查询失败时停止，或通过 `AGY_TG_REF=v1.4.3` 显式指定版本。非 GitHub 仓库回退到最高稳定版本标签，不能验证其是否为 Release。已有标签被重定向时，更新器仅刷新目标标签。
 > - 首次配置选择 `auto` 时，安装器要求工作目录已存在且不包含 Bot 安装目录。此检查只针对首次配置，不会修改已有配置，也不能阻止以后通过 `/cd` 切换目录；建议同时配置最小范围的 `ALLOWED_WORKDIRS`。
 > - 支持通过环境变量非交互安装或自定义安装路径：
 >   ```bash

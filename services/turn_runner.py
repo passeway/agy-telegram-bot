@@ -21,7 +21,7 @@ from agy_telemetry import (
     format_turn_footer,
     read_context_stats as _default_read_context_stats,
 )
-from services.redelivery import PartialReplyDeliveryError, _PARTIAL_REDELIVERY_HEADER
+from services.redelivery import DeliveryReceipt, PartialReplyDeliveryError, _PARTIAL_REDELIVERY_HEADER
 from services.session_service import WorkdirNotAllowedError, WorkdirNotFoundError
 from session_runtime import (
     PersistentSession,
@@ -249,6 +249,17 @@ class TurnRunnerMixin:
                         )
                         cur_update._schedule_finished = True
                         self._scheduled_transition(current_job_id, outcome)
+                        receipt = getattr(cur_update, "_scheduled_delivery_receipt", None)
+                        if outcome == "delivery_pending" and receipt is not None:
+                            job = self.schedule_store.jobs.get(current_job_id)
+                            if job is not None:
+                                pending = getattr(self, "_pending_schedule_receipts", None)
+                                if pending is None:
+                                    pending = self._pending_schedule_receipts = {}
+                                pending[current_job_id] = receipt
+                                receipt.attach(
+                                    lambda job=job, receipt=receipt: self._scheduled_delivery_sent(job, receipt)
+                                )
                     if (
                         was_cancelled
                         or chat_id in self.cancelled_chats
@@ -566,6 +577,9 @@ class TurnRunnerMixin:
                 await self.send_final_reply(update, status_msg_box[0], final_text)
             except PartialReplyDeliveryError as exc:
                 delivery_pending = True
+                receipt = DeliveryReceipt() if scheduled else None
+                if scheduled:
+                    update._scheduled_delivery_receipt = receipt
                 logger.error(
                     "Partial final reply delivery for chat=%s (%s); buffering remaining chunks only.",
                     chat_id,
@@ -574,16 +588,19 @@ class TurnRunnerMixin:
                 self._record_undelivered_reply(
                     chat_id,
                     f"{_PARTIAL_REDELIVERY_HEADER}{exc.remaining_text}",
-                    bot=context.bot,
+                    bot=context.bot, receipt=receipt,
                 )
             except TelegramError as exc:
                 delivery_pending = True
+                receipt = DeliveryReceipt() if scheduled else None
+                if scheduled:
+                    update._scheduled_delivery_receipt = receipt
                 logger.error(
                     "Failed to deliver final reply for chat=%s after completed turn: %s; buffering for redelivery.",
                     chat_id,
                     exc,
                 )
-                self._record_undelivered_reply(chat_id, final_text, bot=context.bot)
+                self._record_undelivered_reply(chat_id, final_text, bot=context.bot, receipt=receipt)
             if scheduled:
                 if hit_eof or state.is_error or state.saw_step_error or state.oversized_terminal:
                     update._schedule_outcome = "error"

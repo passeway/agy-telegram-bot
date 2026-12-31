@@ -38,6 +38,39 @@ class PartialReplyDeliveryError(TelegramError):
         self.remaining_text = remaining_text
 
 
+class DeliveryReceipt:
+    """Link all chunks of one buffered reply to its scheduled execution."""
+
+    def __init__(self) -> None:
+        self.delivered = False
+        self._callback: Any = None
+
+    def attach(self, callback: Any) -> None:
+        self._callback = callback
+        if self.delivered:
+            self._notify()
+
+    def mark_delivered(self) -> None:
+        self.delivered = True
+        self._notify()
+
+    def _notify(self) -> None:
+        if self._callback is None:
+            return
+        callback, self._callback = self._callback, None
+        try:
+            callback()
+        except Exception:
+            logger.exception("Failed to update scheduled delivery status")
+
+
+class _TrackedReply(str):
+    def __new__(cls, text: str, receipt: DeliveryReceipt) -> "_TrackedReply":
+        value = super().__new__(cls, text)
+        value.receipt = receipt
+        return value
+
+
 class RedeliveryMixin:
     """Chunk-safe, rate-limit-aware recovery queue for undelivered Telegram replies."""
 
@@ -111,6 +144,8 @@ class RedeliveryMixin:
                     await self._send_direct_md(tg_bot, chat_id, payload)
                 except PartialReplyDeliveryError as exc:
                     remainder = f"{_PARTIAL_REDELIVERY_HEADER}{exc.remaining_text}"
+                    if isinstance(text, _TrackedReply):
+                        remainder = _TrackedReply(remainder, text.receipt)
                     if q.maxlen is None or len(q) < q.maxlen:
                         q.appendleft(remainder)
                     logger.debug(
@@ -131,6 +166,8 @@ class RedeliveryMixin:
                         q.appendleft(text)
                     raise
                 delivered += 1
+                if isinstance(text, _TrackedReply):
+                    text.receipt.mark_delivered()
             if not q:
                 self._undelivered_replies.pop(chat_id, None)
             return delivered
@@ -186,9 +223,12 @@ class RedeliveryMixin:
         task.add_done_callback(_cleanup)
 
     def _record_undelivered_reply(
-        self: Any, chat_id: int, text: str, bot: Any | None = None
+        self: Any, chat_id: int, text: str, bot: Any | None = None,
+        *, receipt: DeliveryReceipt | None = None,
     ) -> None:
         if not text:
             return
-        self._undelivered_replies[chat_id].append(text)
+        self._undelivered_replies[chat_id].append(
+            _TrackedReply(text, receipt) if receipt is not None else text
+        )
         self._schedule_redelivery(chat_id, bot=bot, immediate=False)
