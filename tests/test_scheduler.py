@@ -121,6 +121,8 @@ class TestSchedulerBotIntegration(unittest.TestCase):
             async def _fake_execute_prompt(update: object, context: object, prompt: str) -> None:
                 ran_prompts.append((update.effective_chat.id, prompt))  # type: ignore[attr-defined]
                 await update.effective_message.reply_text("常熟今日多云 7~11℃")  # type: ignore[attr-defined]
+                update._schedule_managed = True  # type: ignore[attr-defined]
+                bot._scheduled_transition(update.scheduled_job_id, "ok")  # type: ignore[attr-defined]
 
             bot.execute_prompt = _fake_execute_prompt  # type: ignore[method-assign]
 
@@ -273,7 +275,9 @@ class TestSchedulerBotIntegration(unittest.TestCase):
             bot.pending_queues[42].clear()
 
             async def _fake_enqueue(update: object, context: object, prompt: str) -> None:
-                bot.pending_queues[42].append(SimpleNamespace(prompt=prompt, retired=False))
+                update._schedule_managed = True  # type: ignore[attr-defined]
+                bot.pending_queues[42].append(SimpleNamespace(prompt=prompt, retired=False, scheduled_job_id=job.job_id))
+                bot._scheduled_transition(job.job_id, "queued")
 
             bot.execute_prompt = _fake_enqueue  # type: ignore[method-assign]
             await bot._run_scheduled_job(job, manual=False)
