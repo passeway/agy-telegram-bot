@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import signal
+import tempfile
 import time
 from collections import deque
 from contextlib import suppress
@@ -246,19 +247,24 @@ class BotStateStore:
     def save(self) -> None:
         payload = {str(cid): asdict(cfg) for cid, cfg in self.chats.items()}
         lock_path = self.path.with_name(self.path.name + ".lock")
-        tmp_path = self.path.with_suffix(".tmp")
         with open(lock_path, "a+", encoding="utf-8") as lock_f:
             with suppress(OSError):
                 os.chmod(lock_path, 0o600)
             fcntl.flock(lock_f, fcntl.LOCK_EX)
             try:
-                with open(tmp_path, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, ensure_ascii=False, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                with suppress(OSError):
-                    os.chmod(tmp_path, 0o600)
-                tmp_path.replace(self.path)
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(payload, f, ensure_ascii=False, indent=2)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    tmp_path.replace(self.path)
+                finally:
+                    with suppress(FileNotFoundError):
+                        tmp_path.unlink()
             finally:
                 fcntl.flock(lock_f, fcntl.LOCK_UN)
 
